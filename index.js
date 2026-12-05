@@ -581,9 +581,8 @@ function initializeSettings() {
     const value = extension_settings[MODULE_NAME];
     const storedVersion = Number(value.schemaVersion || 0);
     if (storedVersion > SCHEMA_VERSION) {
-        // 兼容模式：数据由更高版本的扩展写入时，不再停用以避免配置被判为损坏。
-        // 以本版本的结构规范化后继续使用，并把 schemaVersion 回落写入。
-        console.warn(`[Quicker Api] 检测到更高版本的数据 (schemaVersion=${storedVersion})，已按兼容模式继续加载。`);
+        toastr.error('Quicker Api 数据来自更高版本。当前扩展保持停用以避免损坏配置。');
+        return false;
     }
 
     if (!value.migratedFromCustomOpenAIProfiles) {
