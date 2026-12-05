@@ -2,7 +2,7 @@ import { extension_settings } from '../../../extensions.js';
 import { chat_completion_sources, oai_settings, openai_settings, openai_setting_names, proxies } from '../../../openai.js';
 import { SECRET_KEYS, secret_state } from '../../../secrets.js';
 import { Popup, POPUP_TYPE } from '../../../popup.js';
-import { cancelDebounce, download } from '../../../utils.js';
+import { cancelDebounce } from '../../../utils.js';
 import { eventSource, event_types, getRequestHeaders, saveSettings, saveSettingsDebounced } from '../../../../script.js';
 import { yaml } from '../../../../lib.js';
 import * as openaiHost from '../../../openai.js';
@@ -13,16 +13,17 @@ const platform = createPlatformAdapter({ openai: openaiHost, settingsApi: settin
 
 const MODULE_NAME = 'quickerApi';
 const LEGACY_MODULE_NAME = 'customOpenAIProfiles';
-const SCHEMA_VERSION = 15;
+const SCHEMA_VERSION = 16;
 const PANEL_COLLAPSED_STORAGE_KEY = 'quickerApi.panelCollapsed';
 const MODEL_PICKER_LAYOUT_STORAGE_KEY = 'quickerApi.modelPickerLayout';
+const NATIVE_COLLAPSED_STORAGE_KEY = 'quickerApi.nativeCollapsed';
 // Dropdown option layouts. "compact" is desktop-only; phones show it as normal.
 const MODEL_PICKER_LAYOUTS = {
     normal: { label: '普通', icon: 'fa-table-cells-large' },
     compact: { label: '紧凑', icon: 'fa-table-cells' },
     single: { label: '单行', icon: 'fa-list' },
 };
-const EMPTY_SECRET_LABEL = 'Quicker Api · No key';
+const EMPTY_SECRET_LABEL = 'api快捷工具 · No key';
 const BUILTIN_QUICK_URLS = Object.freeze([
     { name: 'OpenAI', url: 'https://api.openai.com/v1' },
     { name: 'OpenRouter', url: 'https://openrouter.ai/api/v1' },
@@ -115,17 +116,12 @@ const DEFAULT_SETTINGS = {
     // switch the provider. When on, a preset applies and records its bound
     // Profile (presetBindings/presetModels are kept either way).
     presetLink: false,
-    // On by default: the profile list shows only the profile names, without
-    // the "[format]" prefix.
-    hideProfileFormat: true,
     presetBindings: {},
     presetModels: {},
     migratedFromCustomOpenAIProfiles: false,
     blockedSecretKeys: {},
     quickActions: [],
     quickActionPlacement: 'leftSendForm',
-    // What the quick entry menu lists: saved schemes, or every channel's favorite models.
-    quickMenuMode: 'schemes',
     // The quick action last applied by the user; its parameter overrides are
     // used only while the live connection still matches it.
     activeQuickActionId: '',
@@ -194,6 +190,13 @@ let nativeModelReconcileTimer = null;
 const nativePresetCaptureHandlers = {};
 const ownedPopups = new Set();
 const activeFetchControllers = new Set();
+// Round-robin cursor for "one URL, many keys": one counter per provider.
+const keyRotationCursor = new Map();
+// Upstream failures worth retrying with the next key. The backend forwards most
+// of these through; 401 is mapped to 400 for streaming, so 400 is inspected
+// separately against the error body.
+const KEY_RETRYABLE_STATUS = new Set([401, 403, 429, 500, 502, 503, 504]);
+const GENERATION_PATH = '/api/backends/chat-completions/generate';
 
 
 function settings() {
@@ -211,7 +214,7 @@ function finishSettingsSave(snapshot, success) {
         clearTimeout(settingsSaveTimer);
         const previous = settingsSaveState;
         settingsSaveState = success ? 'saved' : 'error';
-        if (!success && previous !== 'error') toastr.warning('Quicker Api 设置尚未确认保存到服务器，请检查连接并重试保存；请勿直接刷新，以免丢失未保存的修改。');
+        if (!success && previous !== 'error') toastr.warning('api快捷工具 设置尚未确认保存到服务器，请检查连接并重试保存；请勿直接刷新，以免丢失未保存的修改。');
     }
     for (const waiter of [...settingsSaveWaiters]) {
         if (waiter.snapshot === snapshot) waiter.complete(success);
@@ -275,6 +278,14 @@ function normalizeText(value) {
 function normalizeModelList(value) {
     if (!Array.isArray(value)) return [];
     return [...new Set(value.map(item => normalizeText(item).slice(0, 500)).filter(Boolean))].slice(0, 1000);
+}
+
+// A provider's key pool: secret IDs (secret slots) or Quicker reverse-proxy
+// preset names (proxy slots). Only the primary credential is guaranteed to be
+// present in the host; pool entries point at credentials written on save.
+function normalizeKeyPool(value) {
+    if (!Array.isArray(value)) return [];
+    return [...new Set(value.map(item => normalizeText(typeof item === 'string' ? item : item?.id)).filter(Boolean))].slice(0, 100);
 }
 
 function sanitizeName(value) {
@@ -346,14 +357,6 @@ function getSecretEntry(key, id) {
 
 function getActiveSecret(key) {
     return getSecretEntries(key).find(entry => entry.active) || null;
-}
-
-// What a key list may show of a key: the host's masked value, or the same mask
-// (the last three characters of a long key) when the host exposes the plain value.
-function keyPreview(value) {
-    if (typeof value !== 'string' || !value) return '';
-    if (/^\*{7}/.test(value)) return value;
-    return value.length > 10 ? `${'*'.repeat(7)}${value.slice(-3)}` : '*'.repeat(10);
 }
 
 function presetLinkEnabled() {
@@ -540,13 +543,11 @@ function normalizeProfile(raw) {
         secretId: String(raw?.secretId || ''),
         proxyPreset: String(raw?.proxyPreset || ''),
         needsSecret: Boolean(raw?.needsSecret),
-        // Secret ids of the keys this Profile holds in its own key slot.
-        // Only a pool of two or more that contains `secretId` is kept.
-        keyPool: usesProxyProfile(format, String(raw?.endpoint || '')) ? [] : normalizeKeyPool(raw?.keyPool, String(raw?.secretId || '')),
-        // Keys of the pool that are kept but switched off (never `secretId`), and how
-        // the enabled ones are used: 'off' keeps to `secretId`, the rest rotate.
-        keyPoolDisabled: [],
-        keyRotation: normalizeKeyRotation(raw?.keyRotation),
+        // Key pool for "one URL, many keys" rotation + failover. `keys` lists
+        // credential references (secret ids or proxy preset names); the primary
+        // credential above is always tried first and never has to be listed.
+        keys: normalizeKeyPool(raw?.keys),
+        rotateKeys: Boolean(raw?.rotateKeys),
         // Per-model protocol overrides, only for favorites; a model without one uses `format`.
         modelFormats: normalizeModelFormats(favoriteEntries(raw?.modelFormats, availableModels), format),
         // Credentials of other key slots those overrides need (slot -> secret id / proxy preset).
@@ -559,12 +560,7 @@ function normalizeProfile(raw) {
         draft: Boolean(raw?.draft),
         updatedAt: String(raw?.updatedAt || ''),
     };
-    profile.keyPoolDisabled = normalizeKeyPoolDisabled(raw?.keyPoolDisabled, profile.keyPool, profile.secretId);
     if (!profile.draft) delete profile.draft;
-    if (!profile.keyPoolDisabled.length) delete profile.keyPoolDisabled;
-    // Sequential rotation is what a pool does when nothing else is stored.
-    if (!profile.keyPool.length || profile.keyRotation === 'sequential') delete profile.keyRotation;
-    if (!profile.keyPool.length) delete profile.keyPool;
     return profile;
 }
 
@@ -581,8 +577,7 @@ function initializeSettings() {
     const value = extension_settings[MODULE_NAME];
     const storedVersion = Number(value.schemaVersion || 0);
     if (storedVersion > SCHEMA_VERSION) {
-        toastr.error('Quicker Api 数据来自更高版本。当前扩展保持停用以避免损坏配置。');
-        return false;
+        toastr.warning('api快捷工具 检测到来自更高版本的数据，已按兼容模式继续加载。');
     }
 
     if (!value.migratedFromCustomOpenAIProfiles) {
@@ -615,11 +610,9 @@ function initializeSettings() {
     value.blockedSecretKeys = value.blockedSecretKeys && typeof value.blockedSecretKeys === 'object' ? value.blockedSecretKeys : {};
     value.nativeUi = value.nativeUi === true;
     value.presetLink = value.presetLink === true;
-    value.hideProfileFormat = value.hideProfileFormat !== false;
     value.quickActionPlacement = ['leftSendForm', 'rightSendForm', 'qrButtons', 'disabled'].includes(value.quickActionPlacement)
         ? value.quickActionPlacement
         : 'rightSendForm';
-    value.quickMenuMode = normalizeQuickMenuMode(value.quickMenuMode);
     value.quickActions = Array.isArray(value.quickActions)
         ? value.quickActions.map(normalizeQuickAction).filter(action => action.preset || action.profileId || action.model)
         : [];
@@ -698,7 +691,7 @@ function keyExposureHelpHtml() {
     const guidance = keyExposureGuidance();
     const steps = guidance.steps.map(step => `<li>${escapeHtml(step)}</li>`).join('');
     const code = guidance.code ? `<pre><code>${escapeHtml(guidance.code)}</code></pre>` : '';
-    return `<strong>${escapeHtml(guidance.title)}</strong><p>${escapeHtml(guidance.intro)}</p>${code}<ul>${steps}</ul><p>启用后，Quicker Api 才能：</p><ul><li>点击眼睛查看已保存密钥</li><li>复制已保存密钥</li></ul>`;
+    return `<strong>${escapeHtml(guidance.title)}</strong><p>${escapeHtml(guidance.intro)}</p>${code}<ul>${steps}</ul><p>启用后，api快捷工具 才能：</p><ul><li>点击眼睛查看已保存密钥</li><li>复制已保存密钥</li></ul>`;
 }
 
 function toolbarHtml() {
@@ -706,15 +699,20 @@ function toolbarHtml() {
     return `
         <section id="quicker_api" class="quicker-api">
             <div class="quicker-api__title">
-                <button id="quicker_api_toggle" class="quicker-api__toggle" type="button" aria-expanded="true" aria-controls="quicker_api_body" title="收起 Quicker Api">
-                    <span class="quicker-api__brand"><i class="fa-solid fa-bolt"></i> Quicker Api</span>
+                <button id="quicker_api_toggle" class="quicker-api__toggle" type="button" aria-expanded="true" aria-controls="quicker_api_body" title="收起 api快捷工具">
+                    <span class="quicker-api__brand"><i class="fa-solid fa-bolt"></i> api快捷工具</span>
                     <span id="quicker_api_summary" class="quicker-api__summary"></span>
                     <span class="quicker-api__native-hint">已切回原生界面</span>
                     <i class="fa-solid fa-chevron-up quicker-api__chevron" aria-hidden="true"></i>
                 </button>
+                <label class="quicker-api__switch quicker-api__native-switch" for="quicker_api_native_toggle" title="开启后显示酒馆原生的 API 设置（连接配置 / API 类型 / 聊天补全来源）">
+                    <input id="quicker_api_native_toggle" class="quicker-api__switch-input" type="checkbox" role="switch" />
+                    <span class="quicker-api__switch-track" aria-hidden="true"><span class="quicker-api__switch-thumb"></span></span>
+                    <span class="quicker-api__switch-label">酒馆原生设置</span>
+                </label>
                 <label class="quicker-api__switch quicker-api__mode-switch" for="quicker_api_mode" title="关闭后切回 SillyTavern 原生界面">
                     <input id="quicker_api_mode" class="quicker-api__switch-input" type="checkbox" role="switch" checked />
-                    <span class="quicker-api__switch-dot" aria-hidden="true"></span>
+                    <span class="quicker-api__switch-track" aria-hidden="true"><span class="quicker-api__switch-thumb"></span></span>
                     <span class="quicker-api__switch-label">插件启用</span>
                 </label>
             </div>
@@ -727,8 +725,9 @@ function toolbarHtml() {
                     <button id="quicker_api_save" class="menu_button quicker-api__icon-button quicker-api__save-button" type="button" title="保存 API 设置" aria-label="保存 API 设置"><i class="fa-solid fa-floppy-disk"></i></button>
                     <button id="quicker_api_rename" class="menu_button quicker-api__icon-button" type="button" title="重命名 API 设置" aria-label="重命名 API 设置"><i class="fa-solid fa-pen"></i></button>
                     <button id="quicker_api_copy" class="menu_button quicker-api__icon-button" type="button" title="复制 API 设置" aria-label="复制 API 设置"><i class="fa-solid fa-clone"></i></button>
-                    <button id="quicker_api_import_native" class="menu_button quicker-api__text-button" type="button" title="批量迁移 SillyTavern 原生的 OpenAI 连接、反向代理预设和连接配置（Connection Manager）" aria-label="导入原 OAI 设置"><i class="fa-solid fa-file-import"></i><span class="quicker-api__desktop-label">导入原 OAI 设置</span></button>
-                    <button id="quicker_api_backup" class="menu_button quicker-api__icon-button" type="button" title="备份与恢复：导出全部配置到文件，或从备份文件恢复" aria-label="备份与恢复"><i class="fa-solid fa-box-archive"></i></button>
+                    <button id="quicker_api_import_native" class="menu_button quicker-api__text-button" type="button" title="批量迁移 SillyTavern 的 OpenAI、反向代理预设和连接管理器配置" aria-label="导入原 OAI 设置"><i class="fa-solid fa-file-import"></i><span class="quicker-api__desktop-label">导入原 OAI 设置</span></button>
+                    <button id="quicker_api_export" class="menu_button quicker-api__text-button" type="button" title="导出全部配置、密钥与搭配方案为备份文件" aria-label="导出备份"><i class="fa-solid fa-download"></i><span class="quicker-api__desktop-label">导出备份</span></button>
+                    <button id="quicker_api_import" class="menu_button quicker-api__text-button" type="button" title="从备份文件恢复配置、密钥与搭配方案" aria-label="导入备份"><i class="fa-solid fa-upload"></i><span class="quicker-api__desktop-label">导入备份</span></button>
                     <button id="quicker_api_delete" class="menu_button quicker-api__icon-button quicker-api__delete-button" type="button" title="删除 API 设置" aria-label="删除 API 设置"><i class="fa-solid fa-trash"></i></button>
                 </div>
             </div>
@@ -753,7 +752,7 @@ function toolbarHtml() {
                 </select>
             </div>
             <div class="quicker-api__field quicker-api__key-field">
-                <label for="quicker_api_key_input">密钥 / 密码</label>
+                <label for="quicker_api_key_input">密钥</label>
                 <div class="quicker-api__row quicker-api__key-row">
                     <input id="quicker_api_key_input" class="text_pole flex1 quicker-api__secret-masked" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="无凭据" />
                     <div class="quicker-api__key-actions">
@@ -761,7 +760,7 @@ function toolbarHtml() {
                         <aside id="quicker_api_key_help_tooltip" class="quicker-api__key-help-tooltip" role="tooltip">${keyExposureHelpHtml()}</aside>
                         <button id="quicker_api_reveal_key" class="menu_button" type="button" title="显示或隐藏密码" aria-label="显示或隐藏密码"><i class="fa-solid fa-eye-slash"></i></button>
                         <button id="quicker_api_copy_key" class="menu_button" type="button" title="复制密钥" aria-label="复制密钥"><i class="fa-solid fa-copy"></i></button>
-                        <div id="quicker_api_native_key_manager" class="menu_button fa-solid fa-key fa-fw manage-api-keys" title="Manage API keys" aria-label="Manage API keys" data-i18n="[title]Manage API keys" data-key="api_key_custom"></div>
+                        <div id="quicker_api_native_key_manager" class="menu_button fa-solid fa-key fa-fw manage-api-keys" title="管理 API 密钥" aria-label="管理 API 密钥" data-i18n="[title]管理 API 密钥" data-key="api_key_custom"></div>
                     </div>
                 </div>
             </div>
@@ -775,19 +774,101 @@ function toolbarHtml() {
                     <button id="quicker_api_additional_parameters" class="menu_button quicker-api__text-button" type="button" title="打开 SillyTavern 原生附加参数编辑器"><i class="fa-solid fa-sliders"></i><span>附加参数</span></button>
                     <label class="quicker-api__switch quicker-api__preset-link" for="quicker_api_preset_link" title="开启后：切换原生预设会应用它绑定的 API 配置，保存预设或 API 配置会记录绑定。关闭时：预设只管提示词与参数，不改供应商、URL 与模型。">
                         <input id="quicker_api_preset_link" class="quicker-api__switch-input" type="checkbox" role="switch" />
-                        <span class="quicker-api__switch-dot" aria-hidden="true"></span>
+                        <span class="quicker-api__switch-track" aria-hidden="true"><span class="quicker-api__switch-thumb"></span></span>
                         <span class="quicker-api__switch-label">联动预设</span>
-                    </label>
-                    <label class="quicker-api__switch quicker-api__hide-format" for="quicker_api_hide_profile_format" title="开启后：配置下拉框只显示配置名称，不显示前面的 [格式]。">
-                        <input id="quicker_api_hide_profile_format" class="quicker-api__switch-input" type="checkbox" role="switch" />
-                        <span class="quicker-api__switch-dot" aria-hidden="true"></span>
-                        <span class="quicker-api__switch-label">隐藏格式</span>
                     </label>
                 </div>
             </div>
             <div id="quicker_api_status" class="quicker-api__status"></div>
             </div>
         </section>`;
+}
+
+// Folds every native API setting shown ABOVE the extension panel (the
+// connection-profile manager, the API type selector and the chat-completion
+// source selector) into one collapsible section so only the extension panel is
+// left expanded. Nodes are only moved (never removed), so native handlers keep
+// working; expanding restores them in place.
+function setupNativeCollapse() {
+    if (document.getElementById('quicker_api_native_collapse_body')) return;
+    const rmApiBlock = document.getElementById('rm_api_block');
+    if (!rmApiBlock) return;
+
+    // The connection-profile manager renders its block asynchronously after DOM
+    // ready, so it may not exist yet. Wait for it, then fold; a timeout covers
+    // hosts where that extension is disabled or never renders.
+    if (!document.getElementById('connection_profiles')) {
+        let settled = false;
+        const finish = () => { if (settled) return; settled = true; observer.disconnect(); buildNativeCollapse(); };
+        const observer = new MutationObserver(() => {
+            if (document.getElementById('connection_profiles')) finish();
+        });
+        observer.observe(rmApiBlock, { childList: true, subtree: true });
+        setTimeout(finish, 4000);
+        return;
+    }
+    buildNativeCollapse();
+}
+
+function buildNativeCollapse() {
+    if (document.getElementById('quicker_api_native_collapse_body')) return;
+    const rmApiBlock = document.getElementById('rm_api_block');
+    const openaiApi = document.getElementById('openai_api');
+    const quickApi = document.getElementById('quicker_api');
+    if (!rmApiBlock || !openaiApi || !quickApi) return;
+
+    const flexContainer = openaiApi.parentElement;
+    if (!flexContainer || !rmApiBlock.contains(flexContainer)) return;
+
+    // Collect, in document order, everything that sits above the extension
+    // panel: the connection-profile block + "API" heading (before the flex
+    // container), the API type selector + hidden per-source panels (before
+    // #openai_api inside the flex container) and the source selector inside
+    // #openai_api (before the panel itself).
+    const nodesToFold = [];
+    for (let node = rmApiBlock.firstElementChild; node && node !== flexContainer; node = node.nextElementSibling) {
+        nodesToFold.push(node);
+    }
+    for (let node = flexContainer.firstElementChild; node && node !== openaiApi; node = node.nextElementSibling) {
+        nodesToFold.push(node);
+    }
+    for (let node = openaiApi.firstElementChild; node && node !== quickApi; node = node.nextElementSibling) {
+        nodesToFold.push(node);
+    }
+    if (!nodesToFold.length) return;
+
+    const body = document.createElement('div');
+    body.id = 'quicker_api_native_collapse_body';
+    body.className = 'quicker-api__native-collapse-body';
+    body.hidden = true;
+    nodesToFold.forEach(node => body.appendChild(node));
+    rmApiBlock.insertBefore(body, rmApiBlock.firstElementChild);
+
+    const switchInput = document.getElementById('quicker_api_native_toggle');
+    if (!switchInput) return;
+
+    const render = () => {
+        body.hidden = !switchInput.checked;
+        switchInput.closest('label')?.setAttribute('aria-expanded', String(switchInput.checked));
+    };
+    switchInput.addEventListener('change', () => {
+        render();
+        try {
+            globalThis.localStorage.setItem(NATIVE_COLLAPSED_STORAGE_KEY, switchInput.checked ? '0' : '1');
+        } catch {
+            // Folding must still work even if the browser refuses persistence.
+        }
+    });
+
+    // Collapsed by default; once expanded the choice is remembered.
+    let expanded = false;
+    try {
+        expanded = globalThis.localStorage.getItem(NATIVE_COLLAPSED_STORAGE_KEY) === '0';
+    } catch {
+        // Storage may be blocked; fall back to the default (collapsed).
+    }
+    switchInput.checked = expanded;
+    render();
 }
 
 function readBrowserPanelState() {
@@ -838,8 +919,8 @@ function renderPanelCollapseState() {
     if (panel.classList.contains('is-collapsed') !== panelCollapsed) panel.classList.toggle('is-collapsed', panelCollapsed);
     if (body.hidden !== panelCollapsed) body.hidden = panelCollapsed;
     setAttributeIfChanged(toggle, 'aria-expanded', String(!panelCollapsed));
-    setAttributeIfChanged(toggle, 'aria-label', `${panelCollapsed ? '展开' : '收起'} Quicker Api：${panelSummaryText}`);
-    setAttributeIfChanged(toggle, 'title', panelCollapsed ? panelSummaryText : '收起 Quicker Api');
+    setAttributeIfChanged(toggle, 'aria-label', `${panelCollapsed ? '展开' : '收起'} api快捷工具：${panelSummaryText}`);
+    setAttributeIfChanged(toggle, 'title', panelCollapsed ? panelSummaryText : '收起 api快捷工具');
 }
 
 function renderPanelSummary() {
@@ -893,6 +974,36 @@ async function readProfileCredential(profile) {
     return await findSecretBounded(key, profile.secretId);
 }
 
+// The full, deduplicated key pool for a provider, primary credential first.
+// Rotation only makes sense once the pool holds at least two credentials; the
+// primary is always the first failover candidate, then the extras in order.
+function profileKeyPool(profile) {
+    if (!profile) return [];
+    const primary = usesProxyProfile(profile.format, profile.endpoint) ? profile.proxyPreset : profile.secretId;
+    return [...new Set([primary, ...(Array.isArray(profile.keys) ? profile.keys : [])].map(normalizeText).filter(Boolean))];
+}
+
+// Maps a pool entry to the credential a generation request should carry.
+// Secret slots inject the secret id (the backend resolves it by id); proxy
+// slots inject the reverse-proxy password (the backend sends it upstream).
+function keyPoolEntryCredential(profile, id) {
+    if (!id) return null;
+    if (usesProxyProfile(profile.format, profile.endpoint)) {
+        const preset = proxies.find(proxy => proxy.name === id);
+        if (!preset && id === profile.proxyPreset) {
+            const bound = getBoundProxyPreset(profile);
+            return bound && normalizeText(bound.password) !== '' ? { type: 'proxy', password: String(bound.password || '') } : null;
+        }
+        return preset && normalizeText(preset.password) !== '' ? { type: 'proxy', password: String(preset.password || '') } : null;
+    }
+    if (!getSecretEntry(FORMATS[profile.format].secretKey, id)) return null;
+    return { type: 'secret', secretId: id };
+}
+
+function rotationEnabled(profile) {
+    return Boolean(profile?.rotateKeys) && profileKeyPool(profile).length >= 2;
+}
+
 // Formats a single model may use instead of its provider's format. OpenCode has
 // its own endpoint semantics, so it neither gives nor takes per-model formats.
 function modelFormatChoices(profile) {
@@ -922,8 +1033,8 @@ function connectionFor(profile, format = profile?.format) {
     const credential = slot === credentialSlot(profile.format, profile.endpoint)
         ? { secretId: profile.secretId, proxyPreset: profile.proxyPreset, needsSecret: profile.needsSecret }
         : slot === 'proxy'
-            ? { secretId: '', proxyPreset: String(extra.proxy || ''), needsSecret: false, keyPool: [] }
-            : { secretId: String(extra[slot] || ''), proxyPreset: '', needsSecret: !extra[slot], keyPool: [] };
+            ? { secretId: '', proxyPreset: String(extra.proxy || ''), needsSecret: false }
+            : { secretId: String(extra[slot] || ''), proxyPreset: '', needsSecret: !extra[slot] };
     return {
         ...profile,
         ...credential,
@@ -953,233 +1064,14 @@ function connectionMissingCredential(connection) {
     return !connection.secretId || !getSecretEntry(FORMATS[connection.format].secretKey, connection.secretId);
 }
 
-// `keepPool`: a key from outside the channel's pool joins it instead of replacing it.
-function setConnectionSecret(profile, format, secretId, { keepPool = false } = {}) {
+function setConnectionSecret(profile, format, secretId) {
     const slot = credentialSlot(format, profile.endpoint);
     if (slot === credentialSlot(profile.format, profile.endpoint)) {
         profile.secretId = secretId;
         profile.needsSecret = false;
-        const pool = profile.keyPool || [];
-        if (pool.includes(secretId) || (keepPool && pool.length && pool.length < KEY_POOL_LIMIT)) {
-            // The channel's own key is always one of its enabled keys.
-            if (!pool.includes(secretId)) profile.keyPool = [...pool, secretId];
-            const disabled = (profile.keyPoolDisabled || []).filter(id => id !== secretId);
-            if (disabled.length) profile.keyPoolDisabled = disabled;
-            else delete profile.keyPoolDisabled;
-        } else {
-            // A key from outside the pool replaces the pool.
-            clearKeyPool(profile);
-        }
     } else {
         profile.extraCredentials = { ...profile.extraCredentials, [slot]: secretId };
     }
-}
-
-// ---------------------------------------------------------------------------
-// Key pool: a Profile may hold several keys of its own key slot. Every
-// generation activates the next one in the host's slot before the host sends
-// the request (round-robin), and a request the upstream refused because of its
-// key is sent again with the next key. Both only use /api/secrets/rotate, so
-// no host support for per-request keys is needed.
-// ---------------------------------------------------------------------------
-const KEY_POOL_LIMIT = 100;
-// Extra attempts for one request; each uses a key that request has not tried.
-const KEY_FAILOVER_LIMIT = 3;
-// A key the upstream refused is skipped by the rotation for this long.
-const KEY_COOLDOWN_MS = 60000;
-const GENERATE_PATH = '/api/backends/chat-completions/generate';
-const keyPoolCursors = new Map(); // Profile id -> index of the next key (session only)
-const keyPoolCooldowns = new Map(); // secret id -> time until which it is skipped
-const keyPoolLast = new Map(); // Profile id -> the key the last generation used (random rotation)
-const KEY_POOL_FIELDS = Object.freeze(['keyPool', 'keyPoolDisabled', 'keyRotation']);
-// How a channel with several enabled keys uses them. 'off' is not listed: it
-// keeps to the channel's own key.
-const KEY_ROTATIONS = Object.freeze({
-    sequential: { label: '顺序轮询', summary: count => `${count} 把密钥轮询`, hint: '每次生成按顺序换下一把' },
-    random: { label: '随机轮询', summary: count => `${count} 把密钥随机轮询`, hint: '每次生成随机换一把' },
-    failover: { label: '故障切换', summary: count => `${count} 把密钥，故障时切换`, hint: '一直使用排在最前的可用密钥，被上游拒绝后才换下一把' },
-});
-
-function normalizeKeyRotation(value) {
-    return value === 'off' || Object.hasOwn(KEY_ROTATIONS, String(value)) ? value : 'sequential';
-}
-
-function normalizeKeyPoolDisabled(raw, pool, secretId) {
-    return [...new Set((Array.isArray(raw) ? raw : []).map(id => String(id || '')))].filter(id => id !== secretId && pool.includes(id));
-}
-
-function clearKeyPool(profile) {
-    for (const field of KEY_POOL_FIELDS) delete profile[field];
-}
-
-// After Object.assign(target, normalized): the pool fields the normalized Profile no longer has.
-function dropStaleKeyPoolFields(target, normalized) {
-    for (const field of KEY_POOL_FIELDS) if (!Object.hasOwn(normalized, field)) delete target[field];
-}
-
-// One key per line; blank lines and repeats are dropped.
-function parseKeyList(text) {
-    return [...new Set(String(text ?? '').split(/\r?\n/).map(normalizeText).filter(Boolean))].slice(0, KEY_POOL_LIMIT);
-}
-
-function normalizeKeyPool(raw, secretId) {
-    const pool = [...new Set((Array.isArray(raw) ? raw : []).map(id => String(id || '')).filter(Boolean))].slice(0, KEY_POOL_LIMIT);
-    return secretId && pool.length >= 2 && pool.includes(secretId) ? pool : [];
-}
-
-// The keys a connection holds in its slot: the saved keys of its pool that still
-// exist there, when there are two or more and its own key is among them; else
-// its own key alone.
-function connectionStoredKeys(connection) {
-    if (!connection?.secretId || connection.needsSecret || usesProxyProfile(connection.format, connection.endpoint)) return [];
-    const key = FORMATS[connection.format]?.secretKey;
-    if (!key) return [];
-    const empty = settings().emptySecretIds[key];
-    const exists = id => id !== empty && Boolean(getSecretEntry(key, id));
-    const pool = (connection.keyPool || []).filter(exists);
-    if (pool.length >= 2 && pool.includes(connection.secretId)) return pool;
-    return exists(connection.secretId) ? [connection.secretId] : [];
-}
-
-// The keys a connection rotates through: its enabled keys, when rotation is on
-// and there are two or more of them.
-function connectionKeyPool(connection) {
-    if (normalizeKeyRotation(connection?.keyRotation) === 'off') return [];
-    const disabled = new Set(connection?.keyPoolDisabled || []);
-    const pool = connectionStoredKeys(connection).filter(id => !disabled.has(id));
-    return pool.length >= 2 && pool.includes(connection.secretId) ? pool : [];
-}
-
-function keyPoolSummary(connection) {
-    const count = connectionKeyPool(connection).length;
-    return count ? KEY_ROTATIONS[normalizeKeyRotation(connection.keyRotation)].summary(count) : '';
-}
-
-// The slot's active key belongs to the connection: its own key or one of its pool.
-function connectionAcceptsSecret(connection, secretId) {
-    return secretId === connection.secretId || (Boolean(secretId) && connectionKeyPool(connection).includes(secretId));
-}
-
-// The pool a generation request rotates through: the applied Profile's, and only
-// when the request really is that Profile's own connection and does not already
-// name a key itself.
-function requestKeyPool(generateData) {
-    if (extensionDisabled || teardownPending || settings().nativeUi || normalizeText(generateData?.secret_id)) return null;
-    const profile = profiles().find(item => item.id === settings().activeProfileId);
-    if (!profile || profile.draft || (profile.keyPool || []).length < 2 || !requestMatchesProfile(profile, generateData)) return null;
-    const connection = connectionFor(profile, effectiveFormat(profile, generateData.model));
-    const pool = connectionKeyPool(connection);
-    return pool.length ? { profile, key: FORMATS[connection.format].secretKey, pool, strategy: normalizeKeyRotation(connection.keyRotation) } : null;
-}
-
-// The next key of the pool, skipping `exclude` and (while another key is
-// available) keys the upstream refused a moment ago. Sequential: the next one
-// in order. Random: any, but not the one used a moment ago. Failover: always
-// the first one in order.
-function nextPoolKey(profileId, pool, exclude = new Set(), strategy = 'sequential') {
-    const now = Date.now();
-    if (strategy === 'random' || strategy === 'failover') {
-        const usable = pool.filter(id => !exclude.has(id));
-        const ready = usable.filter(id => (keyPoolCooldowns.get(id) || 0) <= now);
-        let candidates = ready.length ? ready : usable;
-        if (!candidates.length) return '';
-        if (strategy === 'random' && candidates.length > 1) candidates = candidates.filter(id => id !== keyPoolLast.get(profileId));
-        const id = strategy === 'failover' ? candidates[0] : candidates[Math.floor(Math.random() * candidates.length)];
-        keyPoolLast.set(profileId, id);
-        return id;
-    }
-    const start = (keyPoolCursors.get(profileId) || 0) % pool.length;
-    let cooling = -1;
-    for (let step = 0; step < pool.length; step++) {
-        const index = (start + step) % pool.length;
-        if (exclude.has(pool[index])) continue;
-        if ((keyPoolCooldowns.get(pool[index]) || 0) > now) {
-            if (cooling < 0) cooling = index;
-            continue;
-        }
-        keyPoolCursors.set(profileId, (index + 1) % pool.length);
-        return pool[index];
-    }
-    if (cooling < 0) return '';
-    keyPoolCursors.set(profileId, (cooling + 1) % pool.length);
-    return pool[cooling];
-}
-
-// rotateSecretVerified serializes activations, so concurrent generations never interleave them.
-function activatePoolKey(key, id) {
-    return rotateSecretVerified(key, id);
-}
-
-// Rotation. The host awaits this listener and reads the slot's active key
-// when the request arrives, so the key activated here is the one it sends.
-function rotateKeyPoolForRequest(generateData) {
-    // A running operation owns the key slots; the request uses the current key.
-    if (pendingOperations) return undefined;
-    const target = requestKeyPool(generateData);
-    if (!target) return undefined;
-    const id = nextPoolKey(target.profile.id, target.pool, new Set(), target.strategy);
-    return activatePoolKey(target.key, id).then(activated => {
-        if (!activated) console.warn('[QuickerApi] Key pool rotation could not be confirmed; the request uses the slot\'s current key.');
-    });
-}
-
-// Whether a generation response reports that the upstream refused the key, and
-// with which status. Only what the host forwards verbatim is trusted: the HTTP
-// status (the host turns 401 into "400 Unauthorized"), or, for the host's
-// non-streaming JSON error, the upstream reason phrase it copies into
-// error.message. Response text is never searched for status numbers.
-const KEY_FAILURE_REASONS = Object.freeze({ unauthorized: 401, forbidden: 403, 'too many requests': 429 });
-async function keyFailureStatus(response, body) {
-    if ([401, 403, 429].includes(response.status)) return response.status;
-    if (response.status === 400) return /^unauthorized$/i.test(normalizeText(response.statusText)) ? 401 : 0;
-    if (!response.ok || body.stream || !/json/i.test(response.headers.get('Content-Type') || '')) return 0;
-    try {
-        const data = await response.clone().json();
-        if (!data || typeof data !== 'object' || !data.error || typeof data.error !== 'object') return 0;
-        if (data.quota_error === true) return 429;
-        return KEY_FAILURE_REASONS[normalizeText(data.error.message).toLowerCase()] || 0;
-    } catch {
-        return 0;
-    }
-}
-
-// Failover: the identical request is sent again with the next key of the pool,
-// at most KEY_FAILOVER_LIMIT times and never twice with the same key. Nothing
-// of a refused response reaches the host.
-async function failoverGeneration(response, options, resend) {
-    let target = null;
-    let body = null;
-    try {
-        const applied = profiles().find(item => item.id === settings().activeProfileId);
-        if ((applied?.keyPool || []).length < 2) return response;
-        body = JSON.parse(options.body);
-        target = body && typeof body === 'object' ? requestKeyPool(body) : null;
-    } catch {
-        return response;
-    }
-    if (!target) return response;
-    let current = getActiveSecret(target.key)?.id || '';
-    const tried = new Set([current]);
-    const limit = Math.min(KEY_FAILOVER_LIMIT, target.pool.length - 1);
-    let retries = 0;
-    let lastStatus = 0;
-    for (;;) {
-        const status = await keyFailureStatus(response, body);
-        if (!status) break;
-        lastStatus = status;
-        if (current) keyPoolCooldowns.set(current, Date.now() + KEY_COOLDOWN_MS);
-        if (retries >= limit || options.signal?.aborted || extensionDisabled || teardownPending || pendingOperations || presetTransitionBlocked) break;
-        const next = nextPoolKey(target.profile.id, target.pool, tried, target.strategy);
-        if (!next || !await activatePoolKey(target.key, next)) break;
-        retries++;
-        tried.add(next);
-        current = next;
-        try { void response.body?.cancel().catch(() => undefined); } catch { /* Already consumed. */ }
-        console.warn(`[QuickerApi] The upstream refused a pooled key (HTTP ${status}); retrying with the next key (${retries}/${limit}).`);
-        response = await resend();
-    }
-    if (retries) toastr.warning(`密钥池：密钥被上游拒绝（HTTP ${lastStatus}），已自动换用其他密钥重试 ${retries} 次。`);
-    return response;
 }
 
 function credentialSlotLabel(slot) {
@@ -1271,10 +1163,7 @@ function updateCredentialEditor(profile = selectedProfile()) {
         : proxyMode
             ? (hasCredential ? '已配置代理密码（点击眼睛查看）' : '未配置代理密码')
             : (hasCredential ? '已配置密钥（点击眼睛查看）' : '未配置密钥');
-    const storedKeys = hasCredential && !proxyMode ? connectionStoredKeys(profile).length : 0;
-    clearKeyEditor(storedKeys > 1
-        ? `已配置 ${storedKeys} 把密钥（${keyPoolSummary(profile) ? KEY_ROTATIONS[normalizeKeyRotation(profile.keyRotation)].label : '未轮询'}；增减请到渠道管理，在此填写一把会替换全部）`
-        : placeholder);
+    clearKeyEditor(placeholder);
     $('#quicker_api_native_key_manager').attr('data-key', config.secretKey).data('key', config.secretKey).toggle(!proxyMode);
 }
 
@@ -1544,10 +1433,10 @@ function renderModelControl(profile = selectedProfile(), modelOverride = null) {
         $('<button id="quicker_api_add_model" class="menu_button" type="button" title="添加模型到收藏并使用" aria-label="添加模型到收藏并使用"><i class="fa-solid fa-plus"></i><span class="quicker-api__desktop-label">添加</span><span class="quicker-api__mobile-label">添加模型</span></button>'),
         $('<button id="quicker_api_fetch_models" class="menu_button" type="button" title="获取模型并切换到“全部”列表"><i class="fa-solid fa-arrows-rotate"></i><span class="quicker-api__desktop-label">获取模型</span><span class="quicker-api__mobile-label">获取模型</span></button>'),
         $('<button id="quicker_api_channels" class="menu_button" type="button" title="渠道管理：供应商连接、收藏模型与单模型协议"><i class="fa-solid fa-server"></i><span class="quicker-api__desktop-label">渠道管理</span><span class="quicker-api__mobile-label">渠道管理</span></button>'),
-        $('<button class="menu_button quicker-api__manage-actions" type="button" title="便捷按钮管理"><i class="fa-solid fa-bolt"></i><span class="quicker-api__desktop-label">便捷按钮管理</span><span class="quicker-api__mobile-label">便捷按钮</span></button>'),
+        $('<button class="menu_button quicker-api__manage-actions" type="button" title="搭配方案：把模型与预设绑定"><i class="fa-solid fa-link"></i><span class="quicker-api__desktop-label">搭配方案</span><span class="quicker-api__mobile-label">搭配方案</span></button>'),
     );
     updateModelTrigger(mainModelPicker);
-    if (reopen) openModelPicker({ host: mainModelPicker, query, focusSearch: refocus, restoreFocus: refocus });
+    if (reopen) openModelPicker({ host: mainModelPicker, query, focusSearch: refocus });
     renderPanelSummary();
 }
 
@@ -1605,8 +1494,6 @@ function modelPickerDropdown(host = currentModelPickerHost()) {
 
 let modelPickerColumns = 1;
 let modelPickerPositionFrame = 0;
-// Height of the visible viewport when the dropdown opened; a shorter one later means an on-screen keyboard.
-let modelPickerOpenViewHeight = 0;
 let modelPickerLayout = null;
 
 function readModelPickerLayout() {
@@ -1667,14 +1554,6 @@ function visibleViewportRect() {
     return { top, left, bottom: top + (viewport?.height || window.innerHeight), right: left + (viewport?.width || window.innerWidth) };
 }
 
-// The search box is being typed in with an on-screen keyboard: the viewport shrank
-// since the dropdown opened, or the device is a touch device.
-function modelPickerKeyboardActive(dropdown, view) {
-    const active = document.activeElement;
-    if (!(active instanceof HTMLElement) || !dropdown.contains(active) || !active.matches('.quicker-api__model-search-input')) return false;
-    return view.bottom - view.top < modelPickerOpenViewHeight - 1 || Boolean(globalThis.matchMedia?.('(pointer: coarse)').matches);
-}
-
 function positionModelPicker() {
     modelPickerPositionFrame = 0;
     const host = openModelPickerHost;
@@ -1684,13 +1563,8 @@ function positionModelPicker() {
     if (!dropdown || dropdown.hidden || !trigger) return;
     const rect = trigger.getBoundingClientRect();
     const view = visibleViewportRect();
-    // The trigger was hidden (drawer closed).
-    if (!rect.width && !rect.height) return closeModelPicker();
-    // The trigger is fully out of view. While the search box is typed in, that is the
-    // on-screen keyboard covering it (or the browser scrolling the focused box into
-    // view): closing would drop the focus and dismiss the keyboard again, so the
-    // dropdown stays and is kept inside the visible area instead.
-    if ((rect.bottom < view.top || rect.top > view.bottom) && !modelPickerKeyboardActive(dropdown, view)) return closeModelPicker();
+    // The trigger was hidden (drawer closed) or scrolled fully out of view.
+    if ((!rect.width && !rect.height) || rect.bottom < view.top || rect.top > view.bottom) return closeModelPicker();
     applyModelPickerLayout(dropdown);
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
     const margin = 8;
@@ -1738,7 +1612,7 @@ function unbindModelPickerPosition() {
     modelPickerPositionFrame = 0;
 }
 
-function openModelPicker({ host = mainModelPicker, query = '', focusSearch = true, restoreFocus = false } = {}) {
+function openModelPicker({ host = mainModelPicker, query = '', focusSearch = true } = {}) {
     if (openModelPickerHost && openModelPickerHost !== host) closeModelPicker();
     const picker = modelPickerElement(host);
     const dropdown = modelPickerDropdown(host);
@@ -1753,17 +1627,12 @@ function openModelPicker({ host = mainModelPicker, query = '', focusSearch = tru
     if (!portal.length) portal = $(`<div id="${host.id}_portal" class="quicker-api__model-portal openDrawer pinnedOpen">`).appendTo(host.portalParent());
     dropdown.appendTo(portal).prop('hidden', false);
     $(`#${host.id}_trigger`).attr('aria-expanded', 'true');
-    if (!wasOpen) {
-        const view = visibleViewportRect();
-        modelPickerOpenViewHeight = view.bottom - view.top;
-    }
     positionModelPicker();
     if (!wasOpen) bindModelPickerPosition();
     const search = dropdown.find('.quicker-api__model-search-input').val(query);
     renderModelPickerOptions(host);
-    // Avoid summoning the on-screen keyboard on touch devices, but give back a
-    // focus the search box already had before a re-render.
-    if (restoreFocus || (focusSearch && !globalThis.matchMedia?.('(pointer: coarse)').matches)) search[0]?.focus({ preventScroll: true });
+    // Avoid summoning the on-screen keyboard on touch devices.
+    if (focusSearch && !globalThis.matchMedia?.('(pointer: coarse)').matches) search[0]?.focus({ preventScroll: true });
 }
 
 function closeModelPicker({ host = currentModelPickerHost(), focusTrigger = false } = {}) {
@@ -2056,21 +1925,13 @@ function renderProfileEditor(profile = selectedProfile(), modelOverride = null) 
     editorModelBaseline = getEditorModel(format);
 }
 
-// The full label stays in the tooltip, so the format is still visible when
-// the list hides it.
-function labelProfileOption(option, profile) {
-    const name = `${profile.name}${profile.draft ? '（未保存）' : ''}`;
-    const full = `[${FORMATS[profile.format].label}] ${name}`;
-    return option.text(settings().hideProfileFormat ? name : full).attr('title', full);
-}
-
 function renderProfiles(preferredId = null) {
-    const select = $('#quicker_api_profile_select').empty().append($('<option>').val('').text('— 选择 API 配置 —'));
+    const select = $('#quicker_api_profile_select').empty().append($('<option>').val('').text('— 选择配置 —'));
     for (const profile of [...profiles()].sort((a, b) => a.name.localeCompare(b.name))) {
         if (!isFormatSupported(profile.format) && !$('#quicker_api_format option').toArray().some(option => option.value === profile.format)) {
             $('#quicker_api_format').append($('<option disabled>').val(profile.format).text(`${FORMATS[profile.format].label}（当前宿主不支持）`));
         }
-        select.append(labelProfileOption($('<option>').val(profile.id), profile));
+        select.append($('<option>').val(profile.id).text(`${profile.name}${profile.draft ? '（未保存）' : ''}`));
     }
     const selectedId = preferredId ?? settings().selectedProfileId ?? '';
     select.val(profiles().some(profile => profile.id === selectedId) ? selectedId : '');
@@ -2117,13 +1978,9 @@ function adoptNativeActiveSecret(profile) {
     if (usesProxyProfile(connection.format, connection.endpoint) || !profileMatchesNative(profile, { includeModel: false })) return false;
     const key = FORMATS[connection.format].secretKey;
     if (getBlockedSecretMessage(key)) return false;
-    // A rotating pool owns its slot: generations rotate through it, so a key
-    // picked elsewhere is not adopted. Without rotation the picked key becomes
-    // the channel's key and joins its saved keys.
-    if (connectionKeyPool(connection).length) return false;
     const active = getActiveSecret(key);
     if (!active || active.id === connection.secretId || active.id === settings().emptySecretIds[key]) return false;
-    setConnectionSecret(profile, connection.format, active.id, { keepPool: true });
+    setConnectionSecret(profile, connection.format, active.id);
     profile.updatedAt = new Date().toISOString();
     scheduleSettingsSave();
     return true;
@@ -2165,7 +2022,7 @@ function renderStatus(extraMessage = '') {
     const presetName = currentPresetName();
     if (profile) {
         if (!isFormatSupported(profile.format)) return setStatus('当前宿主不支持该格式；配置已保留但不能应用。', 'warning');
-        if (profile.draft) return setStatus('新配置尚未保存：填写 URL、密钥与模型后点击“保存 API 设置”。', 'warning');
+        if (profile.draft) return setStatus('新配置尚未保存：填写接口地址、密钥与模型后点击“保存 API 设置”。', 'warning');
         const connection = liveConnection(profile);
         const proxyMode = usesProxyProfile(connection.format, connection.endpoint);
         const blockedMessage = proxyMode ? '' : getBlockedSecretMessage(FORMATS[connection.format].secretKey);
@@ -2173,13 +2030,12 @@ function renderStatus(extraMessage = '') {
         if (settings().activeProfileId !== profile.id) return setStatus(extraMessage || '所选配置未应用。', 'warning');
         if (editorHasUnsavedChanges(profile)) return setStatus('当前修改尚未保存。', 'warning');
         if (!profileMatchesNative(profile, { includeModel: false })
-            || (!proxyMode && !connectionAcceptsSecret(connection, getActiveSecret(FORMATS[connection.format].secretKey)?.id))) {
+            || (!proxyMode && getActiveSecret(FORMATS[connection.format].secretKey)?.id !== connection.secretId)) {
             return setStatus('原生连接与所选配置不一致，请重新应用。', 'warning');
         }
         if (presetLinkEnabled() && presetName && settings().presetBindings[presetName] !== profile.id) return setStatus('当前预设未绑定到所选配置。', 'warning');
         if (!profileHasCredential(connection, connection.format, connection.endpoint)) return setStatus('当前配置凭据为空。', 'warning');
-        const pool = keyPoolSummary(connection);
-        return setStatus(pool ? `已保存并安全应用（密钥池：${pool}）。` : '已保存并安全应用。');
+        return setStatus('已保存并安全应用。');
     }
     if (Object.keys(settings().blockedSecretKeys).length) return setStatus('安全阻断：凭据状态无法确认。', 'warning');
     if (presetLinkEnabled() && presetName && !settings().presetBindings[presetName]) return setStatus('当前预设未绑定。', 'warning');
@@ -2247,7 +2103,7 @@ function guardGenerationWhenBlocked(generateData) {
         generateData.chat_completion_source = 'quicker_api_preset_transition';
         generateData.custom_url = '';
         generateData.reverse_proxy = '';
-        toastr.error('Quicker Api 正在安全切换预设凭据，本次生成已阻断。');
+        toastr.error('api快捷工具 正在安全切换预设凭据，本次生成已阻断。');
         return;
     }
     const format = Object.values(FORMATS).find(config => config.source === generateData.chat_completion_source);
@@ -2264,7 +2120,6 @@ function guardGenerationWhenBlocked(generateData) {
     const profile = profiles().find(item => item.id === settings().activeProfileId) || null;
     excludeProfileBodyParameters(profile, generateData);
     applyQuickActionParameters(generateData);
-    return rotateKeyPoolForRequest(generateData);
 }
 
 // A quick action is "in use" when every part it sets matches the live state.
@@ -2309,7 +2164,7 @@ function enqueueOperation(operation) {
             return await operation();
         } catch (error) {
             console.error('[QuickerApi] Operation failed:', error);
-            toastr.error('Quicker Api 操作失败；未确认的连接不会被启用。');
+            toastr.error('api快捷工具 操作失败；未确认的连接不会被启用。');
             renderProfiles(settings().selectedProfileId);
         } finally {
             if (!extensionDisabled) setOperationControlsDisabled(false);
@@ -2360,17 +2215,7 @@ async function writeSecretVerified(key, value, label) {
     }
 }
 
-// Every activation of a key goes through one queue, in call order: a key pool
-// rotation that started before a Profile switch always lands before the
-// switch's own activation, never after it.
-let secretRotationQueue = Promise.resolve();
-function rotateSecretVerified(key, id) {
-    const run = () => rotateSecretNow(key, id);
-    secretRotationQueue = secretRotationQueue.then(run, run);
-    return secretRotationQueue;
-}
-
-async function rotateSecretNow(key, id) {
+async function rotateSecretVerified(key, id) {
     if (!id) return false;
     try {
         const response = await fetchWithTimeout('/api/secrets/rotate', {
@@ -2398,6 +2243,302 @@ async function ensureEmptySecret(key) {
         return id;
     }
     return '';
+}
+
+// ---------------------------------------------------------------------------
+// Backup / restore: export the plugin's channels, key pools, bound schemes
+// (搭配方案), quick actions and quick URLs, together with the plaintext of the
+// SillyTavern secret slots those channels reference, as a single JSON file.
+// ---------------------------------------------------------------------------
+
+function countBackupSecrets(secrets) {
+    let count = 0;
+    if (secrets && typeof secrets === 'object') {
+        for (const entries of Object.values(secrets)) {
+            if (Array.isArray(entries)) count += entries.length;
+        }
+    }
+    return count;
+}
+
+function downloadBackupFile(backup) {
+    const json = JSON.stringify(backup, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `api快捷工具-备份-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => { URL.revokeObjectURL(url); link.remove(); }, 1000);
+}
+
+// Collects the plaintext of every non-empty secret slot the plugin manages.
+// Entries the browser cannot expose are skipped and counted, never silently
+// exported as an empty value.
+async function collectBackupSecrets() {
+    const secrets = {};
+    let count = 0;
+    let exposureFailed = 0;
+    const secretKeys = [...new Set(Object.values(FORMATS).map(config => config.secretKey).filter(Boolean))];
+    for (const key of secretKeys) {
+        const entries = getSecretEntries(key).filter(entry => entry.id && entry.id !== settings().emptySecretIds[key]);
+        if (!entries.length) continue;
+        const list = [];
+        for (const entry of entries) {
+            const value = await findSecretBounded(key, entry.id);
+            if (value === null) { exposureFailed++; continue; }
+            list.push({ id: String(entry.id), value: String(value ?? ''), label: String(entry.label ?? '') });
+            count++;
+        }
+        if (list.length) secrets[key] = list;
+    }
+    return { secrets, count, exposureFailed };
+}
+
+async function exportBackup() {
+    const state = await readAuthoritativeSecretState();
+    if (!state) {
+        toastr.error('无法读取密钥状态，导出失败。');
+        return;
+    }
+    const collected = await collectBackupSecrets();
+    const referencedPresets = new Set(profiles().map(profile => profile.proxyPreset).filter(Boolean));
+    const proxyPresets = proxies
+        .filter(proxy => referencedPresets.has(proxy.name))
+        .map(proxy => ({ name: String(proxy.name), url: String(proxy.url || ''), password: String(proxy.password || '') }));
+
+    const backup = {
+        app: 'api快捷工具',
+        backupVersion: 1,
+        exportedAt: new Date().toISOString(),
+        schemaVersion: SCHEMA_VERSION,
+        settings: {
+            profiles: profiles().filter(profile => !profile.draft).map(profile => structuredClone(profile)),
+            selectedProfileId: settings().selectedProfileId || null,
+            presetLink: settings().presetLink,
+            presetBindings: Object.assign({}, settings().presetBindings),
+            presetModels: Object.assign({}, settings().presetModels),
+            quickActions: settings().quickActions.map(action => structuredClone(action)),
+            quickActionPlacement: settings().quickActionPlacement,
+            quickUrls: settings().quickUrls.map(item => structuredClone(item)),
+        },
+        secrets: collected.secrets,
+        proxyPresets,
+    };
+    downloadBackupFile(backup);
+    const presetCount = Object.keys(settings().presetBindings).length;
+    if (collected.exposureFailed) {
+        toastr.warning(`已导出备份，但有 ${collected.exposureFailed} 个密钥无法读取明文（浏览器无权读取），这些密钥不会被备份。`);
+    } else {
+        toastr.success(`已导出备份：${profiles().length} 个配置、${collected.count} 个密钥、${presetCount} 个搭配方案。`);
+    }
+}
+
+// Writes the imported secrets and returns an `oldId -> newId` map keyed by
+// `${secretKey}:${oldId}`. Values already present in the slot are reused so a
+// repeated import does not duplicate keys; each slot's live key is restored
+// afterwards so importing never leaves a stray active credential.
+async function importSecrets(backupSecrets) {
+    const idMap = {};
+    let count = 0;
+    const transitionWasBlocked = presetTransitionBlocked;
+    beginPresetTransition();
+    try {
+        const state = await readAuthoritativeSecretState();
+        if (!state) return { idMap, count, error: '无法读取密钥状态' };
+        const activeBefore = {};
+        for (const key of [...new Set(Object.values(FORMATS).map(config => config.secretKey).filter(Boolean))]) {
+            activeBefore[key] = state[key]?.find(entry => entry.active)?.id || '';
+        }
+        for (const [key, entries] of Object.entries(backupSecrets || {})) {
+            if (!Object.values(FORMATS).some(config => config.secretKey === key)) continue;
+            if (!Array.isArray(entries)) continue;
+            for (const entry of entries) {
+                const value = normalizeText(entry?.value);
+                const label = normalizeText(entry?.label) || '导入的密钥';
+                let newId = '';
+                if (value) {
+                    const match = await findMatchingSecret(key, value);
+                    newId = match.entry ? match.entry.id : await writeSecretVerified(key, value, label);
+                }
+                if (entry?.id && newId) idMap[`${key}:${entry.id}`] = newId;
+                if (newId) count++;
+            }
+        }
+        for (const key of [...new Set(Object.values(FORMATS).map(config => config.secretKey).filter(Boolean))]) {
+            const previous = activeBefore[key];
+            if (previous) await rotateSecretVerified(key, previous);
+        }
+    } finally {
+        if (!transitionWasBlocked) endPresetTransition();
+    }
+    return { idMap, count, error: '' };
+}
+
+// Rewrites a restored profile's secret references through the import id map.
+function remapProfileSecrets(profile, secretIdMap) {
+    const primaryKey = FORMATS[profile.format]?.secretKey;
+    if (profile.secretId && primaryKey) {
+        const mapped = secretIdMap[`${primaryKey}:${profile.secretId}`];
+        if (mapped) profile.secretId = mapped;
+    }
+    if (Array.isArray(profile.keys)) {
+        profile.keys = normalizeKeyPool(profile.keys.map(id => secretIdMap[`${primaryKey}:${id}`] || id));
+    }
+    if (profile.extraCredentials && typeof profile.extraCredentials === 'object') {
+        const remapped = {};
+        for (const [slot, value] of Object.entries(profile.extraCredentials)) {
+            remapped[slot] = secretIdMap[`${slot}:${value}`] || value;
+        }
+        profile.extraCredentials = remapped;
+    }
+}
+
+function pickBackupFile() {
+    return new Promise(resolve => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'application/json,.json,text/plain';
+        let settled = false;
+        let focusTimer = null;
+        let safetyTimer = null;
+        const cleanup = () => {
+            window.removeEventListener('focus', onFocus);
+            if (focusTimer) clearTimeout(focusTimer);
+            if (safetyTimer) clearTimeout(safetyTimer);
+            input.remove();
+        };
+        const finish = value => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(value);
+        };
+        const onFocus = () => {
+            if (focusTimer) clearTimeout(focusTimer);
+            focusTimer = setTimeout(() => { if (!input.files?.length) finish(null); }, 400);
+        };
+        input.addEventListener('cancel', () => finish(null));
+        input.addEventListener('change', () => {
+            const file = input.files?.[0];
+            if (!file) return finish(null);
+            const reader = new FileReader();
+            reader.onload = () => finish(String(reader.result ?? ''));
+            reader.onerror = () => finish(null);
+            reader.readAsText(file, 'utf-8');
+        });
+        window.addEventListener('focus', onFocus);
+        // 兜底：部分环境取消文件对话框后不触发 focus，若无兜底会让导入操作永久挂起，
+        // 进而把整个面板锁在禁用状态（表现为卡住）。超时后无条件结束，宁可放弃本次导入也不卡死界面。
+        safetyTimer = setTimeout(() => finish(null), 15000);
+        document.body.appendChild(input);
+        input.click();
+    });
+}
+
+async function importBackup() {
+    const jsonText = await pickBackupFile();
+    if (jsonText === null) return;
+    if (!normalizeText(jsonText)) { toastr.error('备份文件内容为空。'); return; }
+    let backup;
+    try {
+        backup = JSON.parse(jsonText);
+    } catch {
+        toastr.error('备份文件不是有效的 JSON。');
+        return;
+    }
+    if (!backup || backup.app !== 'api快捷工具' || typeof backup.settings !== 'object') {
+        toastr.error('这不是 api快捷工具 的备份文件。');
+        return;
+    }
+    const b = backup.settings;
+    if (!Array.isArray(b.profiles) || !b.profiles.length) {
+        toastr.error('备份文件里没有配置数据。');
+        return;
+    }
+    const secretTotal = countBackupSecrets(backup.secrets);
+    const presetTotal = Object.keys(b.presetBindings || {}).length;
+    const confirmed = await callQuickerPopup(
+        `即将导入 ${b.profiles.length} 个配置、${secretTotal} 个密钥、${presetTotal} 个搭配方案。已存在的配置会保留并生成新副本；导入的密钥会写入新的密钥槽。是否继续？`,
+        POPUP_TYPE.CONFIRM
+    );
+    if (!confirmed) return;
+
+    const { idMap: secretIdMap, error: secretError } = await importSecrets(backup.secrets);
+    if (secretError) { toastr.error(secretError); return; }
+
+    for (const item of (Array.isArray(backup.proxyPresets) ? backup.proxyPresets : [])) {
+        if (!item?.name) continue;
+        const name = String(item.name);
+        const existing = proxies.find(proxy => proxy.name === name);
+        if (existing) {
+            existing.url = String(item.url ?? existing.url ?? '');
+            existing.password = String(item.password ?? existing.password ?? '');
+        } else {
+            proxies.push({ name, url: String(item.url || ''), password: String(item.password || '') });
+        }
+        ensureProxyPresetOption(name);
+    }
+
+    const profileIdMap = {};
+    const imported = [];
+    const existingIds = new Set(profiles().map(profile => profile.id));
+    for (const raw of b.profiles) {
+        const profile = normalizeProfile(structuredClone(raw));
+        delete profile.draft;
+        if (existingIds.has(profile.id)) {
+            const newId = makeId();
+            profileIdMap[String(raw?.id)] = newId;
+            profile.id = newId;
+        } else {
+            profileIdMap[String(raw?.id)] = profile.id;
+        }
+        existingIds.add(profile.id);
+        remapProfileSecrets(profile, secretIdMap);
+        imported.push(profile);
+    }
+    profiles().push(...imported);
+
+    if (b.presetBindings && typeof b.presetBindings === 'object') {
+        for (const [preset, profileId] of Object.entries(b.presetBindings)) {
+            settings().presetBindings[preset] = profileIdMap[String(profileId)] || String(profileId);
+        }
+    }
+    if (b.presetModels && typeof b.presetModels === 'object') {
+        for (const [preset, snapshot] of Object.entries(b.presetModels)) {
+            if (!snapshot || typeof snapshot !== 'object') continue;
+            settings().presetModels[preset] = {
+                profileId: profileIdMap[String(snapshot.profileId)] || String(snapshot.profileId || ''),
+                format: String(snapshot.format || ''),
+                model: String(snapshot.model || '').slice(0, 500),
+            };
+        }
+    }
+    if (Array.isArray(b.quickActions)) {
+        for (const raw of b.quickActions) {
+            const action = normalizeQuickAction(structuredClone(raw), settings().quickActions.length);
+            if (action.profileId) action.profileId = profileIdMap[String(action.profileId)] || action.profileId;
+            if (action.preset || action.profileId || action.model) settings().quickActions.push(action);
+        }
+    }
+    if (Array.isArray(b.quickUrls)) {
+        for (const raw of b.quickUrls) {
+            const item = normalizeQuickUrl(structuredClone(raw));
+            if (item.name && isValidQuickUrl(item.url)) settings().quickUrls.push(item);
+        }
+    }
+    if (b.presetLink === true) settings().presetLink = true;
+    if (['leftSendForm', 'rightSendForm', 'qrButtons', 'disabled'].includes(b.quickActionPlacement)) {
+        settings().quickActionPlacement = b.quickActionPlacement;
+    }
+
+    await readAuthoritativeSecretState();
+    scheduleSettingsSave();
+    renderProfiles(imported[0]?.id || settings().selectedProfileId);
+    ensureQuickActionEntries();
+    toastr.success(`导入完成：${imported.length} 个配置、${Object.keys(secretIdMap).length} 个密钥。`);
 }
 
 function snapshotNative() {
@@ -2498,7 +2639,7 @@ function writeNativeFields(profile, proxyPassword, applyModel, modelOverride = n
         const model = modelOverride ?? profile.model;
         oai_settings[config.modelField] = model;
         if (model) {
-            if (!applyExplicitModel(model, profile.format)) throw new Error('无法应用配置的模型，请检查模型 ID。');
+            if (!applyExplicitModel(model, profile.format)) throw new Error('无法应用配置模型，请检查模型 ID。');
         } else {
             $(config.modelInput).val('').trigger(isCustomFormat(profile.format) ? 'input' : 'change');
         }
@@ -2707,7 +2848,6 @@ function captureNativeProfile(name, format, existing = {}, connection = {}) {
         excludeBody: additional.excludeBody,
         includeHeaders: supportsCustomParameters(normalizedFormat) ? additional.includeHeaders : '',
         secretId,
-        keyPool: sameSlot && !proxyMode ? existing.keyPool : [],
         proxyPreset,
         needsSecret,
         draft: false,
@@ -2881,7 +3021,7 @@ async function createProfile() {
     settings().selectedProfileId = profile.id;
     scheduleSettingsSave();
     renderProfiles(profile.id);
-    toastr.info(`已创建“${profile.name}”；填写 URL、密钥与模型后点击“保存 API 设置”即可启用。`);
+    toastr.info(`已创建“${profile.name}”；填写接口地址、密钥与模型后点击“保存 API 设置”即可启用。`);
     $('#quicker_api_url').trigger('focus');
 }
 
@@ -3000,7 +3140,7 @@ async function collectNativeImportCandidates(authoritative) {
         const usesProxyCredential = Boolean(proxy?.url);
         await add({
             sourceRef: `connection-manager:${normalizeText(nativeProfile.id || nativeProfile.name)}`,
-            sourceLabel: `Connection Manager (${nativeProfile.api})`, name: nativeProfile.name, format,
+            sourceLabel: `连接管理器 (${nativeProfile.api})`, name: nativeProfile.name, format,
             endpoint, model: nativeProfile.model, proxyPreset: proxyMode ? proxy?.name || '' : '',
             plainKey: usesProxyCredential ? proxy.password : '',
             // Any non-empty Anthropic/Gemini endpoint is a reverse proxy. If
@@ -3015,7 +3155,7 @@ async function collectNativeImportCandidates(authoritative) {
         if (!normalizeText(proxy?.url) || proxy.name === 'None' || referencedProxyNames.has(proxy.name)) continue;
         await add({
             sourceRef: `reverse-proxy-preset:${normalizeText(proxy.name)}`,
-            sourceLabel: 'Reverse Proxy Preset', name: proxy.name, format: 'openai', endpoint: proxy.url,
+            sourceLabel: '反向代理预设', name: proxy.name, format: 'openai', endpoint: proxy.url,
             model: '', plainKey: proxy.password, sourceSecretKey: '', sourceSecretId: '',
         });
     }
@@ -3117,417 +3257,6 @@ async function importNativeProfile() {
     if (pending) toastr.warning(`${pending} 个配置需要重新配置凭据。`);
 }
 
-// Backup and restore. A backup is one JSON file with the plugin's own data:
-// Profiles (their keys in plaintext only when asked), quick actions, quick URLs
-// and preset bindings. Restoring only adds: no existing Profile, secret or native
-// proxy preset is replaced, and a name already in use gets a numeric suffix.
-const BACKUP_TYPE = 'st-quicker-api-backup';
-const BACKUP_FORMAT_VERSION = 1;
-const BACKUP_MAX_BYTES = 20 * 1024 * 1024;
-const BACKUP_MAX_PROFILES = 1000;
-const BACKUP_MAX_ITEMS = 500;
-const BACKUP_PROFILE_FIELDS = Object.freeze(['format', 'endpoint', 'opencodeApiFormat', 'model', 'availableModels', 'fetchedModels',
-    'modelListVersion', 'fetchedFromEndpoint', 'includeBody', 'excludeBody', 'includeHeaders', 'modelFormats']);
-let backupPopup = null;
-
-async function buildBackup(includeSecrets) {
-    let unreadable = 0;
-    const read = async (key, id) => {
-        const value = await findSecretBounded(key, id);
-        if (value === null) unreadable++;
-        return normalizeText(value);
-    };
-    const entries = [];
-    for (const profile of profiles()) {
-        if (profile.draft) continue;
-        const key = FORMATS[profile.format].secretKey;
-        let credential = { type: 'none' };
-        if (usesProxyProfile(profile.format, profile.endpoint)) {
-            const password = String(getBoundProxyPreset(profile)?.password || '');
-            credential = { type: 'proxy', ...(password ? (includeSecrets ? { password } : { withheld: true }) : {}) };
-        } else {
-            const stored = connectionStoredKeys(profile);
-            const ids = stored.length ? [profile.secretId, ...stored.filter(id => id !== profile.secretId)]
-                : (profileHasCredential(profile, profile.format, profile.endpoint) ? [profile.secretId] : []);
-            if (ids.length && includeSecrets) {
-                // Every saved key of the channel, its own key first; `disabled` indexes into `keys`.
-                const switchedOff = new Set(profile.keyPoolDisabled || []);
-                const keys = [];
-                const disabled = [];
-                for (const id of ids) {
-                    const value = await read(key, id);
-                    if (!value) continue;
-                    if (switchedOff.has(id)) disabled.push(keys.length);
-                    keys.push(value);
-                }
-                const rotation = normalizeKeyRotation(profile.keyRotation);
-                if (keys.length) {
-                    credential = {
-                        type: 'key', keys,
-                        ...(keys.length > 1 && rotation !== 'sequential' ? { rotation } : {}),
-                        ...(disabled.length ? { disabled } : {}),
-                    };
-                }
-            } else if (ids.length || profile.needsSecret) {
-                // The Profile expects a key that is not in this file.
-                credential = { type: 'key', withheld: true };
-            }
-        }
-        const extraCredentials = {};
-        if (includeSecrets) {
-            for (const [slot, reference] of Object.entries(profile.extraCredentials || {})) {
-                const value = slot === 'proxy'
-                    ? String(proxies.find(proxy => proxy.name === reference)?.password || '')
-                    : (getSecretEntry(slot, reference) ? await read(slot, reference) : '');
-                if (value) extraCredentials[slot] = value;
-            }
-        }
-        entries.push({
-            id: profile.id, name: profile.name,
-            ...Object.fromEntries(BACKUP_PROFILE_FIELDS.map(field => [field, profile[field]])),
-            credential, extraCredentials,
-        });
-    }
-    return {
-        unreadable,
-        backup: {
-            type: BACKUP_TYPE,
-            formatVersion: BACKUP_FORMAT_VERSION,
-            schemaVersion: SCHEMA_VERSION,
-            exportedAt: new Date().toISOString(),
-            includesSecrets: Boolean(includeSecrets),
-            profiles: entries,
-            quickActions: structuredClone(settings().quickActions),
-            quickUrls: structuredClone(settings().quickUrls),
-            presetBindings: { ...settings().presetBindings },
-            presetModels: structuredClone({ ...settings().presetModels }),
-            preferences: { quickActionPlacement: settings().quickActionPlacement, quickMenuMode: settings().quickMenuMode, presetLink: settings().presetLink === true, hideProfileFormat: settings().hideProfileFormat !== false },
-        },
-    };
-}
-
-async function exportBackup(includeSecrets) {
-    if (includeSecrets && !await canReadSecretPlaintext()) {
-        toastr.warning(`无法读取密钥明文，未导出。${keyExposureGuidance().warning} 也可以取消“包含密钥明文”，导出不含密钥的备份。`);
-        return false;
-    }
-    const { backup, unreadable } = await buildBackup(includeSecrets);
-    if (unreadable) {
-        toastr.warning(`有 ${unreadable} 把密钥的明文不可读，未导出。${keyExposureGuidance().warning} 也可以取消“包含密钥明文”，导出不含密钥的备份。`);
-        return false;
-    }
-    if (!backup.profiles.length && !backup.quickActions.length && !backup.quickUrls.length) {
-        toastr.info('没有可备份的内容。');
-        return false;
-    }
-    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-    // SillyTavern's helper returns nothing; TauriTavern's reports delivery and shows its own notice.
-    const result = await download(JSON.stringify(backup, null, 2), `quicker-api-backup-${stamp}.json`, 'application/json');
-    if (result?.delivered === false) return false;
-    if (result === undefined) {
-        toastr.success(`已导出备份：${backup.profiles.length} 个配置${includeSecrets ? '（含密钥明文，请妥善保管）' : '（不含密钥）'}。`);
-    }
-    return true;
-}
-
-function backupCredential(raw, format, endpoint) {
-    if (usesProxyProfile(format, endpoint)) {
-        const password = typeof raw?.password === 'string' ? raw.password : '';
-        return { type: 'proxy', password, keys: [], withheld: !password && raw?.withheld === true };
-    }
-    if (raw?.type !== 'key') return { type: 'none', password: '', keys: [], withheld: false };
-    const keys = parseKeyList((Array.isArray(raw.keys) ? raw.keys : []).filter(key => typeof key === 'string').join('\n'));
-    // The first key is the channel's own and is never switched off.
-    const disabled = [...new Set((Array.isArray(raw.disabled) ? raw.disabled : []).filter(index => Number.isInteger(index) && index > 0 && index < keys.length))];
-    return { type: 'key', password: '', keys, withheld: !keys.length, rotation: normalizeKeyRotation(raw.rotation), disabled };
-}
-
-// Validates a backup file and returns its content in a known shape; throws an
-// Error whose message is shown to the user.
-function parseBackup(text) {
-    let data;
-    try { data = JSON.parse(text); } catch { throw new Error('所选文件不是有效的 JSON 文件。'); }
-    if (!data || typeof data !== 'object' || data.type !== BACKUP_TYPE || !Array.isArray(data.profiles)
-        || !Number.isInteger(data.formatVersion) || data.formatVersion < 1) {
-        throw new Error('所选文件不是 Quicker Api 的备份文件。');
-    }
-    if (data.formatVersion > BACKUP_FORMAT_VERSION || Number(data.schemaVersion) > SCHEMA_VERSION) {
-        throw new Error('备份来自更高版本的 Quicker Api，请先更新插件再恢复。');
-    }
-    const objects = value => (Array.isArray(value) ? value : []).filter(item => item && typeof item === 'object').slice(0, BACKUP_MAX_ITEMS);
-    const record = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
-    const entries = [];
-    let skipped = Math.max(0, data.profiles.length - BACKUP_MAX_PROFILES);
-    for (const raw of data.profiles.slice(0, BACKUP_MAX_PROFILES)) {
-        const name = sanitizeName(raw?.name);
-        // An unknown format is never reinterpreted as another one.
-        if (!raw || typeof raw !== 'object' || !name || typeof raw.format !== 'string' || !Object.hasOwn(FORMATS, raw.format)) { skipped++; continue; }
-        const endpoint = String(raw.endpoint || '');
-        const extraCredentials = Object.fromEntries(Object.entries(record(raw.extraCredentials))
-            .filter(([slot, value]) => typeof value === 'string' && value
-                && (slot === 'proxy' || Object.values(FORMATS).some(config => config.secretKey === slot))));
-        entries.push({
-            id: normalizeText(raw.id), name, format: raw.format, endpoint, raw,
-            credential: backupCredential(raw.credential, raw.format, endpoint), extraCredentials,
-        });
-    }
-    return {
-        exportedAt: String(data.exportedAt || ''),
-        includesSecrets: data.includesSecrets === true,
-        skipped,
-        profiles: entries,
-        quickActions: objects(data.quickActions),
-        quickUrls: objects(data.quickUrls),
-        presetBindings: record(data.presetBindings),
-        presetModels: record(data.presetModels),
-        preferences: data.preferences && typeof data.preferences === 'object' ? data.preferences : null,
-    };
-}
-
-function backupProfileMatch(entry) {
-    const name = entry.name.toLocaleLowerCase();
-    const endpoint = normalizeText(entry.endpoint).toLocaleLowerCase();
-    return profiles().find(profile => !profile.draft && profile.format === entry.format
-        && profile.name.toLocaleLowerCase() === name
-        && normalizeText(profile.endpoint).toLocaleLowerCase() === endpoint) || null;
-}
-
-function backupSlotWritable(slot) {
-    return Object.keys(FORMATS).some(format => FORMATS[format].secretKey === slot && isFormatSupported(format));
-}
-
-// choice: { profiles: Set of indexes into backup.profiles, quickActions, quickUrls, presetBindings, preferences }
-async function restoreBackup(backup, choice) {
-    const idMap = new Map();
-    let restored = 0;
-    let pending = 0;
-    let first = null;
-    for (const [index, entry] of backup.profiles.entries()) {
-        if (!choice.profiles.has(index)) {
-            // References to a Profile that is already here keep working.
-            const existing = backupProfileMatch(entry);
-            if (existing && entry.id) idMap.set(entry.id, existing.id);
-            continue;
-        }
-        if (extensionDisabled || teardownPending) break;
-        const id = makeId();
-        const name = uniqueName(entry.name);
-        const key = FORMATS[entry.format].secretKey;
-        let secretId = '';
-        let proxyPreset = '';
-        let keyPool = [];
-        let keyPoolDisabled = [];
-        let incomplete = entry.credential.withheld;
-        if (entry.credential.type === 'proxy') {
-            // Always a new "Quicker · …" preset: a native preset of the same name stays untouched.
-            proxyPreset = ensureBoundProxyPreset(name, entry.endpoint, entry.credential.password, '', id);
-        } else if (entry.credential.type === 'key') {
-            const keys = backupSlotWritable(key) ? entry.credential.keys : [];
-            const writtenAt = [];
-            for (const [position, value] of keys.entries()) {
-                const written = await writeExtraSecret(key, value, keys.length > 1 ? `${name} · ${position + 1}` : name);
-                writtenAt[position] = written;
-                if (written && !keyPool.includes(written)) keyPool.push(written);
-            }
-            secretId = keyPool[0] || '';
-            keyPoolDisabled = (entry.credential.disabled || []).map(position => writtenAt[position]).filter(written => written && written !== secretId);
-            if (keyPool.length < entry.credential.keys.length) incomplete = true;
-        }
-        const extraCredentials = {};
-        for (const [slot, value] of Object.entries(entry.extraCredentials)) {
-            const label = `${name} · ${credentialSlotLabel(slot)}`;
-            if (slot === 'proxy') {
-                if (entry.endpoint) extraCredentials.proxy = ensureBoundProxyPreset(label, entry.endpoint, value, '', id);
-                continue;
-            }
-            const written = backupSlotWritable(slot) ? await writeExtraSecret(slot, value, label) : '';
-            if (written) extraCredentials[slot] = written;
-            else incomplete = true;
-        }
-        const profile = normalizeProfile({
-            ...entry.raw, id, name, secretId, proxyPreset, keyPool, keyPoolDisabled, keyRotation: entry.credential.rotation, extraCredentials,
-            needsSecret: entry.credential.type === 'key' && !secretId,
-            nativeImportFingerprint: '', draft: false, updatedAt: new Date().toISOString(),
-        });
-        profiles().push(profile);
-        if (entry.id) idMap.set(entry.id, id);
-        first ??= profile;
-        restored++;
-        if (incomplete) pending++;
-    }
-
-    let actions = 0;
-    let skippedActions = 0;
-    if (choice.quickActions) {
-        const list = settings().quickActions;
-        for (const raw of backup.quickActions) {
-            const source = normalizeText(raw.profileId);
-            // A scheme never falls back to whatever connection happens to be live.
-            if (source && !idMap.has(source)) { skippedActions++; continue; }
-            const action = normalizeQuickAction({ ...raw, id: '', profileId: idMap.get(source) || '', sequence: list.length }, list.length);
-            if (!action.preset && !action.profileId && !action.model) continue;
-            if (list.some(item => item.name === action.name && item.preset === action.preset && item.profileId === action.profileId && item.model === action.model)) continue;
-            list.push(action);
-            actions++;
-        }
-    }
-    let urls = 0;
-    if (choice.quickUrls) {
-        for (const raw of backup.quickUrls) {
-            const item = normalizeQuickUrl({ ...raw, id: '' });
-            if (!item.name || !isValidQuickUrl(item.url)) continue;
-            if (settings().quickUrls.some(existing => existing.url.toLocaleLowerCase() === item.url.toLocaleLowerCase())) continue;
-            settings().quickUrls.push(item);
-            urls++;
-        }
-    }
-    let bindings = 0;
-    if (choice.presetBindings) {
-        for (const [presetName, source] of Object.entries(backup.presetBindings)) {
-            const target = profiles().find(profile => profile.id === idMap.get(String(source)));
-            // A preset that is already bound keeps its binding.
-            if (!target || !sanitizeName(presetName) || Object.hasOwn(settings().presetBindings, presetName)) continue;
-            settings().presetBindings[presetName] = target.id;
-            const snapshot = backup.presetModels[presetName];
-            if (snapshot && typeof snapshot.model === 'string' && snapshot.format === target.format) {
-                settings().presetModels[presetName] = presetModelSnapshot(target, snapshot.model);
-            }
-            bindings++;
-        }
-    }
-    const preferences = Boolean(choice.preferences && backup.preferences);
-    if (preferences) {
-        settings().quickActionPlacement = normalizeQuickActionPlacement(backup.preferences.quickActionPlacement, settings().quickActionPlacement);
-        if (backup.preferences.quickMenuMode !== undefined) settings().quickMenuMode = normalizeQuickMenuMode(backup.preferences.quickMenuMode);
-        settings().presetLink = backup.preferences.presetLink === true;
-        $('#quicker_api_preset_link').prop('checked', settings().presetLink);
-        if (!settings().presetLink) clearNativePresetSaveIntent();
-        if (backup.preferences.hideProfileFormat !== undefined) settings().hideProfileFormat = backup.preferences.hideProfileFormat !== false;
-        $('#quicker_api_hide_profile_format').prop('checked', settings().hideProfileFormat);
-    }
-
-    if (!settings().selectedProfileId && first) settings().selectedProfileId = first.id;
-    scheduleSettingsSave();
-    renderProfiles(settings().selectedProfileId);
-    ensureQuickActionEntries();
-    const parts = [restored && `${restored} 个配置`, actions && `${actions} 个便捷方案`, urls && `${urls} 个快捷 URL`,
-        bindings && `${bindings} 个预设绑定`, preferences && '偏好设置'].filter(Boolean);
-    if (parts.length) toastr.success(`已恢复 ${parts.join('、')}。`);
-    else toastr.info('没有新增内容：所选内容已存在。');
-    if (pending) toastr.warning(`${pending} 个配置的密钥未能随备份恢复，请重新填写密钥后保存。`);
-    if (skippedActions) toastr.warning(`${skippedActions} 个便捷方案引用的配置不在本次恢复范围内，已跳过。`);
-    return { restored, pending, actions, skippedActions, urls, bindings, preferences };
-}
-
-async function manageBackup() {
-    if (extensionDisabled || teardownPending || backupPopup) return;
-    const content = $('<div class="quicker-api__model-manager quicker-api__migration quicker-api__backup">');
-    const withSecrets = $('<input type="checkbox" data-backup="secrets">');
-    const exportButton = $('<button type="button" class="menu_button quicker-api__text-button" data-backup="export"><i class="fa-solid fa-file-export"></i><span>导出备份文件</span></button>');
-    const fileInput = $('<input type="file" accept=".json,application/json" data-backup="file" hidden>');
-    const pickButton = $('<button type="button" class="menu_button quicker-api__text-button" data-backup="pick"><i class="fa-solid fa-folder-open"></i><span>选择备份文件</span></button>');
-    const preview = $('<div class="quicker-api__backup-preview">');
-    content.append(
-        $('<section class="quicker-api__backup-section">').append(
-            $('<strong>').text('导出备份'),
-            $('<div class="quicker-api__manager-note">').text('把全部配置、便捷方案、快捷 URL 和预设绑定导出为一个 JSON 文件。尚未保存的草稿配置不会导出。'),
-            $('<label class="checkbox_label">').append(withSecrets, $('<span>').text('包含密钥明文（文件未加密，请妥善保管）')),
-            exportButton,
-        ),
-        $('<section class="quicker-api__backup-section">').append(
-            $('<strong>').text('从备份恢复'),
-            $('<div class="quicker-api__manager-note">').text('恢复只会新增：不会覆盖或删除现有的配置、密钥和原生反代预设，重名的配置会自动加序号。'),
-            pickButton, fileInput, preview,
-        ),
-    );
-    const popup = new Popup(content, POPUP_TYPE.DISPLAY, '', { animation: 'none' });
-    let loaded = null;
-    const setBusy = busy => content.find('button, input').prop('disabled', busy);
-    const showError = message => {
-        loaded = null;
-        preview.empty().append($('<div class="quicker-api__backup-error" role="alert">').text(message));
-        toastr.error(message);
-    };
-    const showBackup = (backup, fileName) => {
-        loaded = backup;
-        const exported = new Date(backup.exportedAt);
-        const facts = [fileName, Number.isNaN(exported.getTime()) ? '' : `导出于 ${exported.toLocaleString()}`,
-            `${backup.profiles.length} 个配置`, backup.includesSecrets ? '含密钥' : '不含密钥（恢复后需重新填写）',
-            backup.skipped ? `${backup.skipped} 个条目无法识别，已忽略` : ''].filter(Boolean);
-        const list = $('<div class="quicker-api__model-list">');
-        backup.profiles.forEach((entry, index) => {
-            const exists = Boolean(backupProfileMatch(entry));
-            const checkbox = $('<input type="checkbox">').attr('data-index', index).prop('checked', !exists);
-            const summary = $('<div class="quicker-api__migration-summary">')
-                .text(`[${FORMATS[entry.format].label}] ${entry.name} · ${entry.endpoint || '官方端点'}${exists ? '（已存在，默认不恢复）' : ''}`);
-            list.append($('<label class="quicker-api__model-item quicker-api__remote-model">').append(checkbox, summary));
-        });
-        const option = (name, label, checked = true) => $('<label class="checkbox_label">').append(
-            $('<input type="checkbox">').attr('data-option', name).prop('checked', checked), $('<span>').text(label));
-        const bindingCount = Object.keys(backup.presetBindings).length;
-        const options = $('<div class="quicker-api__backup-options">').append(
-            backup.quickActions.length ? option('quickActions', `便捷方案（${backup.quickActions.length} 个）`) : null,
-            backup.quickUrls.length ? option('quickUrls', `快捷 URL（${backup.quickUrls.length} 个）`) : null,
-            bindingCount ? option('presetBindings', `预设绑定（${bindingCount} 个）`) : null,
-            // Preferences replace the current ones, so they are only preselected on an empty install.
-            backup.preferences ? option('preferences', '偏好设置（便捷入口位置、联动预设与隐藏格式开关）', !profiles().length) : null,
-        );
-        const restoreButton = $('<button type="button" class="menu_button quicker-api__text-button quicker-api__save-button" data-backup="restore"><i class="fa-solid fa-rotate-left"></i><span>恢复所选</span></button>');
-        restoreButton.on('click', async () => {
-            const picked = name => preview.find(`[data-option="${name}"]`).prop('checked') === true;
-            const choice = {
-                profiles: new Set(preview.find('[data-index]:checked').map((_, input) => Number(input.dataset.index)).get()),
-                quickActions: picked('quickActions'), quickUrls: picked('quickUrls'),
-                presetBindings: picked('presetBindings'), preferences: picked('preferences'),
-            };
-            if (!choice.profiles.size && !choice.quickActions && !choice.quickUrls && !choice.presetBindings && !choice.preferences) {
-                toastr.info('请先勾选要恢复的内容。');
-                return;
-            }
-            const backupToRestore = loaded;
-            setBusy(true);
-            let result = null;
-            try {
-                result = await enqueueOperation(() => restoreBackup(backupToRestore, choice));
-            } finally {
-                setBusy(false);
-            }
-            if (result) await popup.completeAffirmative();
-        });
-        preview.empty().append($('<div class="quicker-api__migration-summary">').text(facts.join(' · ')), list, options, restoreButton);
-    };
-    exportButton.on('click', async () => {
-        setBusy(true);
-        try {
-            await enqueueOperation(() => exportBackup(withSecrets.prop('checked') === true));
-        } finally {
-            setBusy(false);
-        }
-    });
-    // Choosing a file holds no operation and has no deadline: the system file
-    // dialog may stay open for as long as the user needs.
-    pickButton.on('click', () => fileInput[0].click());
-    fileInput.on('change', async () => {
-        const file = fileInput[0].files?.[0];
-        fileInput.val('');
-        if (!file) return;
-        if (file.size > BACKUP_MAX_BYTES) return showError('所选文件过大，不是 Quicker Api 的备份文件。');
-        try {
-            showBackup(parseBackup(await file.text()), file.name);
-        } catch (error) {
-            showError(error?.message || '无法读取所选文件。');
-        }
-    });
-    backupPopup = popup;
-    ownedPopups.add(popup);
-    try {
-        await popup.show();
-    } finally {
-        ownedPopups.delete(popup);
-        backupPopup = null;
-    }
-}
-
 async function saveSelectedProfile() {
     let current = selectedProfile();
     const isNew = !current || current.draft;
@@ -3537,7 +3266,7 @@ async function saveSelectedProfile() {
     let editorUrl;
     try { editorUrl = editorEndpoint(format); } catch (error) { toastr.warning(error.message); return; }
     if (isCustomFormat(format) && !editorUrl) {
-        toastr.warning('自定义格式的 URL 不能为空。');
+        toastr.warning('自定义接口地址不能为空。');
         return;
     }
     if (!current) {
@@ -3560,7 +3289,7 @@ async function saveSelectedProfile() {
     if (!keyValue && slotChanged && profileHasCredential(current, current.format, current.endpoint)) {
         const carried = await readProfileCredential(current);
         if (!carried) {
-            toastr.warning('协议或 URL 变更后密钥需存入新位置，但原密钥明文不可读：请在密钥输入框重新填写后保存。');
+            toastr.warning('协议或接口地址变更后密钥需存入新位置，但原密钥明文不可读：请在密钥输入框重新填写后保存。');
             return;
         }
         keyValue = carried;
@@ -3581,16 +3310,14 @@ async function saveSelectedProfile() {
     const ownProxyPassword = !isNew && proxyMode && usesProxyProfile(current.format, current.endpoint)
         ? String(getBoundProxyPreset(current)?.password || '') : undefined;
     const proxiesBefore = profileProxyNames(current);
-    const captured = captureNativeProfile(current.name, format, captureBase, {
+    Object.assign(current, captureNativeProfile(current.name, format, captureBase, {
         endpoint: editorUrl,
         opencodeApiFormat: String($('#quicker_api_opencode_format').val() || ''),
         // A draft or a Profile moved to another slot never borrows the live
         // connection's proxy password.
         proxyPassword: keyValue || retainedProxy?.password || ownProxyPassword || (captureBase.draft || slotChanged ? '' : undefined),
-    });
-    Object.assign(current, captured);
+    }));
     delete current.draft;
-    dropStaleKeyPoolFields(current, captured);
     current.extraCredentials = extraCredentials;
     if (hasManagedModels(format)) {
         // Favorites are explicit; only a brand-new profile starts with its model favorited.
@@ -3657,7 +3384,7 @@ async function deleteSelectedProfile() {
     if (!profile) return;
     const usedBy = settings().quickActions.filter(action => action.profileId === profile.id).map((action, index) => quickActionDisplayName(action, index));
     const content = $('<div>').append($('<p>').text(`删除配置“${profile.name}”？`), $('<p>').text('不会删除任何原生密钥；相关原生预设绑定会被解除。'));
-    if (usedBy.length) content.append($('<p>').text(`便捷方案「${usedBy.join('、')}」使用了该配置，删除后会被标记为失效，需要重新选择配置。`));
+    if (usedBy.length) content.append($('<p>').text(`搭配方案「${usedBy.join('、')}」使用了该配置，删除后会被标记为失效，需要重新选择配置。`));
     if (!await callQuickerPopup(content, POPUP_TYPE.CONFIRM)) return;
     removeProfileData(profile);
     scheduleSettingsSave();
@@ -3708,7 +3435,6 @@ async function saveAndBindInputKey(profile = selectedProfile(), requestedFormat 
         profile.proxyPreset = ensureBoundProxyPreset(profile.name, endpoint, value, profile.proxyPreset, profile.id);
         profile.secretId = '';
         profile.needsSecret = false;
-        clearKeyPool(profile);
         oai_settings.proxy_password = value;
         setNativeProxyPasswordField(value);
         profile.updatedAt = new Date().toISOString();
@@ -3731,8 +3457,6 @@ async function saveAndBindInputKey(profile = selectedProfile(), requestedFormat 
     clearCredentialSafetyBlock(config.secretKey);
     profile.secretId = result.id;
     profile.needsSecret = false;
-    // A single key typed here replaces the channel's saved keys.
-    clearKeyPool(profile);
     profile.updatedAt = new Date().toISOString();
     scheduleSettingsSave();
     if (!result.exposureAvailable) {
@@ -3782,10 +3506,6 @@ async function copyBoundSecret() {
     const inputValue = String($('#quicker_api_key_input').val() || '');
     const value = inputValue || await readBoundSecret(selectedProfile());
     if (value === null) return;
-    await copyToClipboard(value, '绑定密钥已复制到剪贴板。');
-}
-
-async function copyToClipboard(value, message) {
     try {
         let timeoutId = null;
         await Promise.race([
@@ -3794,11 +3514,9 @@ async function copyToClipboard(value, message) {
                 timeoutId = setTimeout(() => reject(new Error('Clipboard write timed out')), 5000);
             }),
         ]).finally(() => clearTimeout(timeoutId));
-        toastr.success(message);
-        return true;
+        toastr.success('绑定密钥已复制到剪贴板。');
     } catch {
         toastr.error('浏览器拒绝剪贴板写入。');
-        return false;
     }
 }
 
@@ -3858,9 +3576,7 @@ function buildModelsEndpoint(endpoint) {
     const url = new URL(endpoint);
     url.hash = '';
     url.search = '';
-    // A URL that already names an API route (…/chat/completions, …/responses or
-    // …/models itself) is reduced to its base first, so it never becomes …/models/models.
-    url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|responses|models)$/i, '').replace(/\/+$/, '') + '/models';
+    url.pathname = url.pathname.replace(/\/(chat\/completions|responses)\/?$/i, '').replace(/\/$/, '') + '/models';
     return url.toString();
 }
 
@@ -3933,7 +3649,7 @@ async function fetchModelsForProfile(profile, endpoint) {
     let frontendError = null;
     if (!backendOnly) try {
         const key = profile.secretId ? await findSecretBounded(config.secretKey, profile.secretId) : '';
-        if (profile.secretId && key === null) throw new Error('浏览器无权读取已保存的密钥');
+        if (profile.secretId && key === null) throw new Error('浏览器无权读取已保存密钥');
         const headers = { Accept: 'application/json', ...customHeaderObject(profile.includeHeaders) };
         if (key && !Object.keys(headers).some(name => name.toLowerCase() === 'authorization')) headers.Authorization = `Bearer ${key}`;
         const { response, data } = await fetchJsonWithTimeout(buildModelsEndpoint(endpoint), { method: 'GET', headers, cache: 'no-store' });
@@ -3962,7 +3678,6 @@ async function fetchModelsForProfile(profile, endpoint) {
         if (profile.secretId && !boundSecretExists) {
             profile.secretId = '';
             profile.needsSecret = true;
-            clearKeyPool(profile);
             scheduleSettingsSave();
             updateCredentialEditor(profile);
         }
@@ -4010,12 +3725,12 @@ async function fetchModelsForProfile(profile, endpoint) {
 async function fetchCustomModels() {
     const profile = selectedProfile();
     if (!profile || !hasManagedModels(profile.format)) return toastr.info('请先选择并保存 API 配置。');
-    if (profile.draft) return toastr.info('请先填写并保存新配置的 URL 与密钥，再获取模型。');
+    if (profile.draft) return toastr.info('请先填写并保存新配置的接口地址与密钥，再获取模型。');
     if (keyEditorDirty && normalizeText($('#quicker_api_key_input').val())) return toastr.info('请先点击保存按钮保存当前密钥，再获取模型。');
     if (profile.format === 'opencode' && $('#quicker_api_opencode_format').val() !== profile.opencodeApiFormat) return toastr.info('协议已变化，请先保存配置再获取模型。');
     const editorUrl = normalizeText($('#quicker_api_url').val());
-    if (!editorUrl && isCustomFormat(profile.format)) return toastr.warning('请先填写自定义格式的 URL。');
-    if (editorUrl !== normalizeText(profile.endpoint)) return toastr.info('URL 已变化，请先保存配置；保存会清空旧远端快照并保留已选模型。');
+    if (!editorUrl && isCustomFormat(profile.format)) return toastr.warning('请先填写自定义接口地址。');
+    if (editorUrl !== normalizeText(profile.endpoint)) return toastr.info('接口地址已变化，请先保存配置；保存会清空旧远端快照并保留已选模型。');
     try {
         const result = await fetchModelsForProfile(profile, editorUrl);
         profile.fetchedModels = result.models;
@@ -4053,77 +3768,6 @@ function matchesModelSearch(model, query) {
 // Every edit is a draft; "保存" commits all channels, "取消" discards them.
 // ---------------------------------------------------------------------------
 
-// The key settings of a saved channel as the channel manager edits them: the
-// saved keys of its own slot (secret ids), the ones switched off, the key used
-// without rotation (a saved key or a new row), whether and how several keys
-// rotate, the new values given to saved keys (by secret id), and the rows of
-// keys that are not saved yet.
-function channelKeyDraft(profile) {
-    const keys = profile ? connectionStoredKeys(profile) : [];
-    const rotation = normalizeKeyRotation(profile?.keyRotation);
-    return {
-        keys,
-        keyDisabled: (profile?.keyPoolDisabled || []).filter(id => keys.includes(id)),
-        keyPrimary: keys.includes(profile?.secretId) ? profile.secretId : (keys[0] || ''),
-        keyRotate: keys.length > 1 && rotation !== 'off',
-        keyStrategy: rotation === 'off' ? 'sequential' : rotation,
-        keyEdits: {},
-        keyRows: [],
-    };
-}
-
-// The saved keys of a draft that were given a new value: secret id -> value.
-function channelKeyEdits(draft) {
-    return new Map(Object.entries(draft.keyEdits || {}).map(([id, value]) => [id, normalizeText(value)]).filter(([, value]) => value));
-}
-
-let channelKeyRowCount = 0;
-
-// A key that is not saved yet. Its ref never equals a secret id.
-function newChannelKeyRow(value = '') {
-    return { ref: `new:${++channelKeyRowCount}`, value, off: false };
-}
-
-// The new keys of a draft that hold a value, each value once.
-function channelTypedRows(draft) {
-    const seen = new Set();
-    const rows = [];
-    for (const row of draft.keyRows || []) {
-        const value = normalizeText(row.value);
-        if (!value || seen.has(value)) continue;
-        seen.add(value);
-        rows.push({ ref: row.ref, value, off: Boolean(row.off) });
-    }
-    return rows.slice(0, KEY_POOL_LIMIT);
-}
-
-// `draft.key` is what the new rows hold, one key per line.
-function syncChannelKeyText(draft) {
-    draft.key = channelTypedRows(draft).map(row => row.value).join('\n');
-}
-
-// The key a channel uses without rotation: the selected one, else the first.
-function channelPrimaryRef(draft, refs) {
-    return refs.includes(draft.keyPrimary) ? draft.keyPrimary : (refs[0] || '');
-}
-
-// Keys pasted in bulk: one per line, or separated by spaces, commas or semicolons.
-function splitKeyText(text) {
-    return String(text ?? '').split(/[\s,;，；]+/).map(normalizeText).filter(Boolean);
-}
-
-function channelKeyState(draft) {
-    return JSON.stringify([draft.keys || [], draft.keyDisabled || [], draft.keyPrimary || '', Boolean(draft.keyRotate), draft.keyStrategy || 'sequential']);
-}
-
-// Drafts whose rotation switch the user has set by hand; until then it follows
-// what is typed (several keys typed into a channel without a pool turn it on).
-const channelRotationTouched = new WeakSet();
-
-// Drafts whose key in use the user has picked by hand; until then a new key
-// takes over from the saved one when the keys do not rotate.
-const channelPrimaryTouched = new WeakSet();
-
 function channelDraftFrom(profile) {
     return {
         id: profile.id,
@@ -4134,7 +3778,9 @@ function channelDraftFrom(profile) {
         endpoint: profile.endpoint,
         opencodeApiFormat: profile.opencodeApiFormat || 'openai_compat',
         key: '',
-        ...channelKeyDraft(profile),
+        keyPoolText: '',
+        clearPool: false,
+        rotateKeys: profile.rotateKeys === true,
         available: normalizeModelList(profile.availableModels),
         fetched: profileFetchedModels(profile),
         fetchedFromEndpoint: profileFetchedModels(profile).length ? normalizeText(profile.endpoint) : '',
@@ -4146,15 +3792,22 @@ function newChannelDraft(name) {
     const format = isFormatSupported('openai') ? 'openai' : Object.keys(FORMATS).find(isFormatSupported);
     return {
         id: makeId(), isNew: true, deleted: false, name, format, endpoint: format === 'opencode' ? 'zen' : '',
-        opencodeApiFormat: 'openai_compat', key: '', ...channelKeyDraft(null), available: [], fetched: [], fetchedFromEndpoint: '', formats: {},
+        opencodeApiFormat: 'openai_compat', key: '', keyPoolText: '', clearPool: false, rotateKeys: false,
+        available: [], fetched: [], fetchedFromEndpoint: '', formats: {},
     };
 }
 
 const channelCatalogBaselines = new WeakMap();
 
 function channelSnapshot(draft) {
-    // `key` already says what the new rows hold.
-    return JSON.stringify({ ...draft, keyRows: undefined, available: normalizeModelList(draft.available), formats: channelModelFormats(draft) });
+    return JSON.stringify({
+        ...draft,
+        available: normalizeModelList(draft.available),
+        formats: channelModelFormats(draft),
+        keyPoolText: normalizeText(draft.keyPoolText),
+        clearPool: Boolean(draft.clearPool),
+        rotateKeys: Boolean(draft.rotateKeys),
+    });
 }
 
 // Only favorites keep an override, and only one that differs from the channel.
@@ -4169,8 +3822,35 @@ function channelConnectionChanged(draft, profile) {
         || normalizeText(draft.endpoint) !== normalizeText(profile.endpoint)
         || (draft.format === 'opencode' && draft.opencodeApiFormat !== profile.opencodeApiFormat)
         || Boolean(normalizeText(draft.key))
-        || channelKeyEdits(draft).size > 0
-        || channelKeyState(draft) !== channelKeyState(channelKeyDraft(profile));
+        || Boolean(normalizeText(draft.keyPoolText))
+        || Boolean(draft.clearPool)
+        || draft.rotateKeys !== (profile.rotateKeys === true);
+}
+
+// Parses the channel's key-pool textarea into plaintext keys and writes them
+// into the provider's credential slot (secret id or reverse-proxy preset name).
+// Returns the resulting pool references, or null when a write could not be
+// verified. An empty textarea keeps the existing pool; clearPool empties it.
+async function resolveKeyPool(profile, format, endpoint, keyPoolText, clearPool) {
+    const existing = normalizeKeyPool(profile.keys);
+    if (clearPool) return [];
+    const lines = [...new Set(String(keyPoolText || '').split(/\r?\n/).map(normalizeText).filter(Boolean))].slice(0, 100);
+    if (!lines.length) return existing;
+    const ids = [];
+    const proxyMode = usesProxyProfile(format, endpoint);
+    const labelBase = profile.name || '渠道';
+    let index = 1;
+    for (const value of lines) {
+        if (proxyMode) {
+            const reused = proxies.find(proxy => normalizeText(proxy.url) === normalizeText(endpoint) && proxy.password === value);
+            ids.push(reused?.name || ensureBoundProxyPreset(`${labelBase} · 密钥${index++}`, endpoint, value, '', profile.id));
+        } else {
+            const id = await writeExtraSecret(FORMATS[format].secretKey, value, `${labelBase} · 密钥${index++}`);
+            if (!id) return null;
+            ids.push(id);
+        }
+    }
+    return ids;
 }
 
 // Saves a provider's connection without applying it: credentials are written
@@ -4200,14 +3880,7 @@ async function saveChannelConnection(profile, draft) {
     }
     const saved = !profile.draft && !draft.isNew;
     const slotChanged = saved && credentialSlot(profile.format, profile.endpoint) !== credentialSlot(format, endpoint);
-    // New keys are added to the channel's saved keys.
-    const typedRows = channelTypedRows(draft);
-    const typedKeys = typedRows.map(row => row.value);
-    if (typedKeys.length > 1 && proxyMode) {
-        toastr.warning(`“${draft.name}”：${FORMATS[format].label} 填写了自定义地址时使用反代密码，暂不支持密钥池；请只填写一把密钥。`);
-        return false;
-    }
-    let keyValue = typedKeys[0] || '';
+    let keyValue = normalizeText(draft.key);
     if (!keyValue && slotChanged && profileHasCredential(profile, profile.format, profile.endpoint)) {
         const carried = await readProfileCredential(profile);
         if (!carried) {
@@ -4216,80 +3889,28 @@ async function saveChannelConnection(profile, draft) {
         }
         keyValue = carried;
     }
-    // Saved keys given a new value are replaced where they stand; they exist only while the channel stays in its key slot.
-    const edits = saved && !slotChanged && !proxyMode ? channelKeyEdits(draft) : new Map();
-    // The other key slots of the channel follow a new key, and a new value of the channel's own key.
-    const extraCredentials = await provisionModelCredentials({ ...profile, name: draft.name, modelFormats: channelModelFormats(draft) }, format, endpoint, keyValue || edits.get(profile.secretId) || '');
+    const extraCredentials = await provisionModelCredentials({ ...profile, name: draft.name, modelFormats: channelModelFormats(draft) }, format, endpoint, keyValue);
     if (!extraCredentials) return false;
     let secretId = saved && !slotChanged ? profile.secretId : '';
-    let keyPool = [];
-    let keyPoolDisabled = [];
-    let keyRotation = 'sequential';
     let proxyPreset = '';
     if (proxyMode) {
         const password = keyValue || (saved && !slotChanged ? String(getBoundProxyPreset(profile)?.password || '') : '');
         proxyPreset = ensureBoundProxyPreset(draft.name, endpoint, password, saved && !slotChanged ? profile.proxyPreset : '', profile.id);
         secretId = '';
-    } else {
-        // Saved keys belong to their slot: they stay only while the slot does, and only
-        // the ones the draft still lists.
-        const had = saved && !slotChanged ? connectionStoredKeys(profile) : [];
-        const kept = (draft.keys || []).filter(id => had.includes(id));
-        // A key carried over from another slot has no row.
-        const rows = typedRows.length ? typedRows : keyValue ? [{ ref: '', value: keyValue, off: false }] : [];
-        const numbered = kept.length + rows.length > 1;
-        const write = async (value, position) => {
-            const id = await writeExtraSecret(FORMATS[format].secretKey, value, numbered ? `${draft.name} · ${position + 1}` : draft.name);
-            if (!id) toastr.error(`“${draft.name}”：密钥保存或激活状态无法确认。`);
-            return id;
-        };
-        // The new value of a saved key takes its place, its switch and its selection; the old key stays in the host's key store.
-        const replaced = new Map(); // saved id -> the id of its new value
-        for (const [position, id] of kept.entries()) {
-            if (!edits.has(id)) continue;
-            const next = await write(edits.get(id), position);
-            if (!next) return false;
-            replaced.set(id, next);
+    } else if (keyValue) {
+        secretId = await writeExtraSecret(FORMATS[format].secretKey, keyValue, draft.name);
+        if (!secretId) {
+            toastr.error(`“${draft.name}”：密钥保存或激活状态无法确认。`);
+            return false;
         }
-        const current = id => replaced.get(id) || id;
-        const keptNow = [...new Set(kept.map(current))];
-        const typed = [];
-        const written = new Map(); // row ref -> secret id
-        for (const [position, row] of rows.entries()) {
-            const id = await write(row.value, kept.length + position);
-            if (!id) return false;
-            written.set(row.ref, id);
-            if (!typed.includes(id)) typed.push(id);
-        }
-        const all = [...keptNow, ...typed.filter(id => !keptNow.includes(id))].slice(0, KEY_POOL_LIMIT);
-        // A new key keeps the state of its row; a saved key entered again as an enabled row is switched on again.
-        const typedOn = typedRows.filter(row => !row.off).map(row => written.get(row.ref));
-        const switchedOff = new Set([
-            ...(draft.keyDisabled || []).filter(id => kept.includes(id)).map(current),
-            ...typedRows.filter(row => row.off).map(row => written.get(row.ref)),
-        ].filter(id => id && !typedOn.includes(id)));
-        let own = '';
-        if (draft.keyRotate && all.length > 1) {
-            const enabled = all.filter(id => !switchedOff.has(id));
-            if (!enabled.length) {
-                toastr.warning(`“${draft.name}”：启用轮询时至少要启用一把密钥。`);
-                return false;
-            }
-            own = enabled.includes(current(secretId)) ? current(secretId) : enabled[0];
-        } else {
-            // Without rotation the channel uses one key: the selected one, else the first.
-            const ref = channelPrimaryRef(draft, [...kept, ...typedRows.map(row => row.ref)]);
-            own = (kept.includes(ref) ? current(ref) : written.get(ref)) || all[0] || '';
-            switchedOff.delete(own);
-        }
-        // A channel that never had a key keeps what it was bound to; removing every saved key unbinds it.
-        if (all.length || had.length) secretId = own;
-        keyPool = all.length > 1 ? all : [];
-        keyPoolDisabled = [...switchedOff];
-        keyRotation = draft.keyRotate ? normalizeKeyRotation(draft.keyStrategy) : 'off';
     }
     const endpointChanged = normalizeText(profile.endpoint) !== endpoint;
-    const next = normalizeProfile({
+    const poolKeys = await resolveKeyPool(profile, format, endpoint, draft.keyPoolText, draft.clearPool);
+    if (poolKeys === null) {
+        toastr.error(`“${draft.name}”：密钥池保存或激活状态无法确认。`);
+        return false;
+    }
+    Object.assign(profile, normalizeProfile({
         ...profile,
         format,
         endpoint,
@@ -4297,20 +3918,17 @@ async function saveChannelConnection(profile, draft) {
         includeBody: supportsCustomParameters(format) ? profile.includeBody : '',
         includeHeaders: supportsCustomParameters(format) ? profile.includeHeaders : '',
         secretId,
-        keyPool,
-        keyPoolDisabled,
-        keyRotation,
         proxyPreset,
+        keys: poolKeys,
+        rotateKeys: Boolean(draft.rotateKeys),
         needsSecret: !proxyMode && (!secretId || secretId === settings().emptySecretIds[FORMATS[format].secretKey]),
         extraCredentials,
         fetchedModels: endpointChanged ? [] : profile.fetchedModels,
         fetchedFromEndpoint: endpointChanged ? '' : profile.fetchedFromEndpoint,
         draft: false,
         updatedAt: new Date().toISOString(),
-    });
-    Object.assign(profile, next);
+    }));
     delete profile.draft;
-    dropStaleKeyPoolFields(profile, next);
     return true;
 }
 
@@ -4420,57 +4038,7 @@ async function manageChannels(initialId = settings().selectedProfileId) {
         for (const option of $('#quicker_api_opencode_format option').toArray()) opencodeSelect.append($('<option>').val(option.value).text(option.textContent));
         if (!opencodeSelect.children().length) opencodeSelect.append($('<option>').val('openai_compat').text('OpenAI Chat'));
         opencodeSelect.val(draft.opencodeApiFormat);
-        // One row per key: the saved keys of the channel (read-only, masked by the host), then the keys not saved yet.
-        const keyList = $('<div class="quicker-api__channel-keys" data-role="key-list" role="group" aria-label="API 密钥">');
-        const keyCount = $('<span class="quicker-api__channel-badge quicker-api__channel-key-count" data-role="key-count" title="启用 / 全部" hidden>');
-        const keyAction = (action, icon, title, text = '') => $('<button type="button" class="menu_button">').attr({ 'data-key-action': action, title, 'aria-label': title })
-            .append($('<i>').addClass(`fa-solid ${icon}`), text ? $('<span>').text(text) : null);
-        // Copying, removing repeats and clearing sit behind "更多操作".
-        const menuItem = (action, icon, text, title) => $('<button type="button" class="quicker-api__channel-key-menu-item" role="menuitem">').attr({ 'data-key-action': action, title })
-            .append($('<i>').addClass(`fa-solid fa-fw ${icon}`), $('<span>').text(text));
-        const keyMenu = $('<div class="quicker-api__channel-key-menu" data-role="key-menu" role="menu" aria-label="更多操作" hidden>').append(
-            menuItem('copy', 'fa-copy', '复制全部', '复制全部密钥'),
-            menuItem('dedupe', 'fa-filter', '去重复', '移除重复的密钥，每把只保留最前面的一行'),
-            menuItem('clear', 'fa-eraser', '清空', '清空此渠道的全部密钥（密钥仍保留在酒馆的密钥管理中）').addClass('is-danger'),
-        );
-        const keyMoreButton = keyAction('more', 'fa-ellipsis', '更多操作').attr({ 'aria-haspopup': 'menu', 'aria-expanded': 'false' });
-        const keyMore = $('<div class="quicker-api__channel-key-more" data-role="key-more">').append(keyMoreButton, keyMenu);
-        const keyActions = $('<div class="quicker-api__channel-key-actions">').append(
-            keyAction('add', 'fa-plus', '添加一把密钥', '添加'),
-            keyAction('paste', 'fa-paste', '批量粘贴多把密钥', '批量'),
-            keyAction('reveal', 'fa-eye', '显示/隐藏密钥'),
-            keyMore,
-        );
-        const setKeyMenu = (open, focusFirst = false) => {
-            keyMenu.prop('hidden', !open);
-            keyMoreButton.attr('aria-expanded', String(open));
-            if (open && focusFirst) keyMenu.children(':not(:disabled)').first().trigger('focus');
-        };
-        const pastePanel = $('<div class="quicker-api__channel-key-paste" data-role="key-paste" hidden>').append(
-            $('<textarea class="text_pole quicker-api__channel-key-paste-input quicker-api__secret-masked" rows="4" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="批量粘贴密钥" placeholder="每行一把，也可用空格、逗号或分号分隔；重复的会自动跳过">'),
-            $('<div class="quicker-api__channel-key-paste-foot">').append(
-                $('<small data-role="paste-count">'),
-                keyAction('paste-cancel', 'fa-xmark', '取消批量粘贴', '取消'),
-                keyAction('paste-add', 'fa-plus', '添加到密钥列表', '添加'),
-            ),
-        );
-        const pasteInput = pastePanel.find('textarea');
-        const pasteCount = pastePanel.find('[data-role="paste-count"]');
-        const strategySelect = $('<select class="text_pole" data-key-strategy aria-label="轮询方式">');
-        for (const [value, config] of Object.entries(KEY_ROTATIONS)) {
-            // TauriTavern does not pass an upstream refusal on to extensions, so a key is never seen to fail there.
-            if (value === 'failover' && platform.isTauriHost && draft.keyStrategy !== 'failover') continue;
-            strategySelect.append($('<option>').val(value).text(config.label).attr('title', config.hint));
-        }
-        // "轮询 ON/OFF" and, on the same line, how the keys rotate. It sits above the list, so a long list does not push it away.
-        const rotation = $('<div class="quicker-api__channel-rotation" data-role="key-rotation" hidden>').append(
-            $('<label class="quicker-api__switch quicker-api__rotation-switch" title="开启后在已启用的密钥之间轮换；关闭则只使用选中的那一把">').append(
-                $('<input class="quicker-api__switch-input" type="checkbox" role="switch" aria-label="轮询" data-key-rotate>'),
-                $('<span class="quicker-api__switch-label">').text('轮询'),
-                $('<span class="quicker-api__switch-state" data-role="key-rotate-state" aria-hidden="true">').text('OFF'),
-            ),
-            $('<label class="quicker-api__channel-rotation-mode">').append($('<span>').text('方式'), strategySelect),
-        );
+        const keyInput = $('<input class="text_pole" type="password" autocomplete="new-password" spellcheck="false" data-field="key">').val(draft.key);
         const field = (label, control, extraClass = '') => $(`<label class="quicker-api__channel-field ${extraClass}">`).append($('<span>').text(label), control);
         const connection = $('<div class="quicker-api__channel-card" data-card="connection">').append(
             $('<h4><i class="fa-solid fa-plug"></i><span>连接</span></h4>'),
@@ -4479,15 +4047,23 @@ async function manageChannels(initialId = settings().selectedProfileId) {
                 field('API 协议', formatSelect),
                 field('API 地址', $('<input class="text_pole" type="url" autocomplete="off" spellcheck="false" maxlength="2048" data-field="endpoint" placeholder="https://example.com/v1">').val(draft.endpoint), 'is-wide'),
                 field('OpenCode 协议', opencodeSelect, 'quicker-api__channel-opencode'),
-                // Not a <label>: it holds several controls.
-                $('<div class="quicker-api__channel-field is-wide" data-role="key-field">').append(
-                    $('<div class="quicker-api__channel-key-head">').append($('<span>').text('API 密钥'), keyCount, keyActions),
-                    rotation,
-                    pastePanel,
-                    keyList,
-                ),
+                field('API 密钥', $('<div class="quicker-api__channel-key">').append(
+                    keyInput,
+                    $('<button type="button" class="menu_button" data-channel-action="reveal" title="显示/隐藏输入的密钥" aria-label="显示/隐藏输入的密钥"><i class="fa-solid fa-eye"></i></button>'),
+                ), 'is-wide'),
+                field('密钥池', $('<div class="quicker-api__key-pool">').append(
+                    $('<div class="quicker-api__key-pool-row">').append(
+                        $('<input type="checkbox" data-field="rotateKeys">').prop('checked', Boolean(draft.rotateKeys)),
+                        $('<span>多密钥轮询 + 故障转移</span>'),
+                    ),
+                    $('<textarea class="text_pole" rows="3" data-field="keyPoolText" spellcheck="false" autocomplete="off" placeholder="每行一个额外密钥；与上方主密钥一起参与轮询"></textarea>').val(draft.keyPoolText),
+                    $('<div class="quicker-api__key-pool-actions">').append(
+                        $('<button type="button" class="menu_button" data-channel-action="clear-pool" title="清空已保存的密钥池（保存后生效）"><i class="fa-solid fa-broom"></i><span>清空密钥池</span></button>'),
+                        $('<small class="quicker-api__key-pool-hint" data-role="key-pool-hint"></small>'),
+                    ),
+                ), 'is-wide'),
             ),
-            // What the key list itself cannot say.
+            // Only what the key input's placeholder cannot say.
             $('<small class="quicker-api__channel-hint" data-role="credential-hint" hidden>'),
         );
         const models = $('<div class="quicker-api__channel-card" data-card="models">');
@@ -4497,397 +4073,36 @@ async function manageChannels(initialId = settings().selectedProfileId) {
         });
         models.append(catalog.element);
 
-        // The saved keys the draft still lists; they show only while the draft stays in their key slot.
-        const savedKeyCount = profile && !profile.draft && !draft.isNew ? connectionStoredKeys(profile).length : 0;
-        const isProxy = () => usesProxyProfile(draft.format, normalizeText(draft.endpoint));
-        const sameSlot = () => Boolean(profile) && credentialSlot(profile.format, profile.endpoint) === credentialSlot(draft.format, normalizeText(draft.endpoint));
-        const shownKeys = () => (savedKeyCount && !isProxy() && sameSlot() ? draft.keys || [] : []);
-        const enabledKeyCount = () => shownKeys().filter(id => !draft.keyDisabled.includes(id)).length + channelTypedRows(draft).filter(row => !row.off).length;
-        // Plain values of saved keys, read only when asked to show, copy, compare or edit them.
-        const plainKeys = new Map();
-        let revealed = false;
-        // The saved key whose row is being typed into, and whether the host has refused to hand out a key.
-        let editingId = '';
-        let plainUnreadable = false;
-        const readSavedKeys = async () => {
-            const slot = FORMATS[draft.format]?.secretKey;
-            // One at a time: a host that does not allow reading keys is asked only once.
-            for (const id of shownKeys().filter(item => !plainKeys.has(item))) {
-                const value = await findSecretBounded(slot, id);
-                if (value === null) return false;
-                plainKeys.set(id, String(value));
-            }
-            return true;
-        };
-
-        // Number, key, the switch of the key and its removal. The key in use has a green left edge.
-        const makeKeyRow = () => $('<div class="quicker-api__channel-key-row">').append(
-            $('<span class="quicker-api__channel-key-index">'),
-            $('<input class="text_pole quicker-api__channel-key-input" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">'),
-            $('<label class="quicker-api__switch is-bare">').append(
-                $('<input class="quicker-api__switch-input" type="checkbox">'),
-                $('<span class="quicker-api__switch-dot" aria-hidden="true"></span>'),
-            ),
-            $('<button type="button" class="menu_button quicker-api__channel-key-remove"><i class="fa-solid fa-trash-can"></i></button>'),
-        );
-
-        const renderKeys = () => {
-            const proxyMode = isProxy();
-            const slot = FORMATS[draft.format]?.secretKey;
-            const shown = shownKeys();
-            // With no key at all there is always one row to type into.
-            if (!shown.length && !draft.keyRows.length) draft.keyRows.push(newChannelKeyRow());
-            const typed = channelTypedRows(draft);
-            const typedRefs = typed.map(row => row.ref);
-            const total = shown.length + typed.length;
-            // Until the switch is set by hand, a channel without a pool starts rotating when several new keys are entered.
-            if (!channelRotationTouched.has(draft) && savedKeyCount < 2) draft.keyRotate = !proxyMode && typed.length > 1;
-            // The key in use is one of the listed keys. Until one is picked by hand a new key takes over;
-            // otherwise it is the saved choice while that is listed, else the first enabled one.
-            const refs = [...shown, ...typedRefs];
-            if (!channelPrimaryTouched.has(draft) && typedRefs.length) {
-                draft.keyPrimary = typedRefs[0];
-            } else if (!refs.includes(draft.keyPrimary)) {
-                const original = profile ? channelKeyDraft(profile).keyPrimary : '';
-                draft.keyPrimary = refs.includes(original) ? original : (refs.find(ref => !draft.keyDisabled.includes(ref)) || refs[0] || '');
-            }
-            const single = proxyMode || !draft.keyRotate;
-            const liveKey = isLive(draft.id) && slot ? getActiveSecret(slot)?.id : '';
-            const placeholder = proxyMode ? (sameSlot() && profile && !profile.draft && !draft.isNew && profileHasCredential(profile, profile.format, profile.endpoint) ? '留空使用已保存凭据' : '代理密码') : '粘贴或输入 API 密钥';
-            const items = [...shown.map(id => ({ ref: id, id, entry: getSecretEntry(slot, id) })), ...draft.keyRows.map(row => ({ ref: row.ref, row }))];
-            // Rows are rebuilt only when the list itself changes, so typing keeps its focus.
-            const current = keyList.children().toArray();
-            if (current.length !== items.length || current.some((element, index) => element.dataset.keyRef !== items[index].ref)) {
-                editingId = '';
-                keyList.empty();
-                items.forEach(() => keyList.append(makeKeyRow()));
-            }
-            keyList.attr('data-mode', single ? 'single' : 'rotate').toggleClass('is-solo', proxyMode || total < 2);
-            // A checked control that joins a radio group unchecks the others: the state is set once every row has its type.
-            const checks = [];
-            keyList.children().each((index, element) => {
-                const item = items[index];
-                const usable = Boolean(item.id) || typedRefs.includes(item.ref);
-                const repeated = !usable && Boolean(normalizeText(item.row.value));
-                const selected = usable && (single ? item.ref === draft.keyPrimary : item.id ? !draft.keyDisabled.includes(item.id) : !item.row.off);
-                // A saved key shows its mask; clicked, it is typed over, and the new value replaces it on save.
-                const edit = item.id ? draft.keyEdits[item.id] : undefined;
-                const editing = Boolean(item.id) && editingId === item.id;
-                // The key in use: the selected one without rotation, else the one the tavern is using right now.
-                const inUse = total > 1 && usable && (single ? item.ref === draft.keyPrimary : Boolean(item.id) && item.id === liveKey);
-                const row = $(element).attr({ 'data-key-ref': item.ref, 'data-key-id': item.id || null })
-                    .toggleClass('is-off', usable && !selected).toggleClass('is-new', !item.id).toggleClass('is-edited', edit !== undefined).toggleClass('is-live', inUse);
-                const origin = !item.id ? '尚未保存' : edit !== undefined ? '已修改，保存时替换原密钥' : normalizeText(item.entry?.label) ? `已保存，在酒馆密钥管理中名为“${normalizeText(item.entry.label)}”` : '已保存的密钥';
-                row.children('.quicker-api__channel-key-index').text(index + 1).attr('title', inUse ? `${single ? '正在使用的密钥' : '酒馆当前正在使用的密钥'} · ${origin}` : origin);
-                const input = row.children('.quicker-api__channel-key-input');
-                // The row being typed into keeps what it holds.
-                if (!editing) {
-                    const value = item.id ? (edit ?? ((revealed && plainKeys.get(item.id)) || keyPreview(item.entry?.value) || '*'.repeat(10))) : item.row.value;
-                    if (input.val() !== value) input.val(value);
-                }
-                const editable = !item.id || editing || edit !== undefined;
-                input.prop('readOnly', !editable).toggleClass('quicker-api__secret-masked', editable && !revealed).attr({
-                    'data-key-value': item.id ? null : item.ref,
-                    'data-key-saved': item.id || null,
-                    placeholder: item.id ? '输入新密钥以替换，留空则不变' : placeholder,
-                    'aria-label': `密钥 ${index + 1}`,
-                    title: repeated ? '与前面的密钥重复，保存时会忽略' : !item.id ? null : edit !== undefined ? '已修改，保存时替换原密钥' : '点击可修改这把密钥',
-                });
-                const label = single ? '使用这把密钥' : '参与轮询';
-                const toggle = row.find('.quicker-api__switch-input')[0];
-                toggle.checked = false;
-                toggle.type = single ? 'radio' : 'checkbox';
-                toggle.setAttribute('role', single ? 'radio' : 'switch');
-                toggle.name = single ? `quicker_api_channel_key_${draft.id}` : '';
-                toggle.dataset.keyToggle = item.ref;
-                checks.push([toggle, selected]);
-                toggle.disabled = !usable;
-                toggle.setAttribute('aria-label', label);
-                toggle.parentElement.title = label;
-                const removal = item.id ? '从此渠道移除（密钥仍保留在酒馆的密钥管理中）' : '移除这一行';
-                row.children('.quicker-api__channel-key-remove').attr({ 'data-key-remove': item.ref, title: removal, 'aria-label': removal });
-            });
-            for (const [toggle, selected] of checks) toggle.checked = selected;
-            const enabled = single ? Math.min(total, 1) : enabledKeyCount();
-            keyCount.text(`${enabled}/${total}`).prop('hidden', proxyMode || total < 2);
-            const full = total >= KEY_POOL_LIMIT;
-            keyActions.find('[data-key-action="add"], [data-key-action="paste"]').prop('hidden', proxyMode).prop('disabled', full);
-            keyMore.prop('hidden', proxyMode);
-            if (proxyMode) setKeyMenu(false);
-            keyMenu.find('[data-key-action="copy"], [data-key-action="clear"]').prop('disabled', !total);
-            keyMenu.find('[data-key-action="dedupe"]').prop('disabled', total < 2);
-            keyActions.find('[data-key-action="reveal"]').attr('aria-pressed', String(revealed)).children('i').attr('class', revealed ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye');
-            pasteInput.toggleClass('quicker-api__secret-masked', !revealed);
-            if (proxyMode) pastePanel.prop('hidden', true);
-            rotation.prop('hidden', proxyMode || total < 2);
-            rotation.find('[data-key-rotate]').prop('checked', Boolean(draft.keyRotate));
-            rotation.find('[data-role="key-rotate-state"]').text(draft.keyRotate ? 'ON' : 'OFF');
-            strategySelect.val(draft.keyStrategy).prop('disabled', !draft.keyRotate);
-        };
-
-        // The keys in the paste box that the channel does not list yet, as far as there is room for them.
-        const pastedKeys = () => {
-            const have = new Set(channelTypedRows(draft).map(row => row.value));
-            const all = splitKeyText(pasteInput.val());
-            const fresh = [...new Set(all)].filter(value => !have.has(value)).slice(0, Math.max(0, KEY_POOL_LIMIT - shownKeys().length - have.size));
-            return { all, fresh };
-        };
-        const renderPaste = () => {
-            const { all, fresh } = pastedKeys();
-            const skipped = all.length - fresh.length;
-            pasteCount.text(all.length ? `识别到 ${all.length} 把${skipped ? `，跳过 ${skipped} 把（重复或超出上限）` : ''}` : '');
-            pastePanel.find('[data-key-action="paste-add"]').prop('disabled', !fresh.length).children('span').text(fresh.length ? `添加 ${fresh.length} 把` : '添加');
-            // The box is as tall as its text, up to its maximum height; long keys wrap.
-            const box = pasteInput[0];
-            box.style.height = 'auto';
-            box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
-        };
-
         const renderCredentialHint = () => {
-            renderKeys();
-            const proxyMode = isProxy();
             const slot = credentialSlot(draft.format, normalizeText(draft.endpoint));
             const saved = profile && !profile.draft && !draft.isNew;
-            const hasOwn = saved && sameSlot() && profileHasCredential(profile, profile.format, profile.endpoint);
+            const hasOwn = saved && credentialSlot(profile.format, profile.endpoint) === slot && profileHasCredential(profile, profile.format, profile.endpoint);
             const extraSlots = [...new Set(profileFormats({ format: draft.format, modelFormats: channelModelFormats(draft) })
                 .map(format => credentialSlot(format, normalizeText(draft.endpoint))).filter(item => item !== slot))];
-            const typed = channelTypedRows(draft);
-            const shown = shownKeys();
-            const total = shown.length + typed.length;
             const parts = [];
-            if (!typed.length && !hasOwn && saved && profileHasCredential(profile, profile.format, profile.endpoint)) parts.push('协议或地址变更：保存时沿用原密钥（不可读时需重新填写）。');
+            if (!normalizeText(draft.key) && !hasOwn && saved && profileHasCredential(profile, profile.format, profile.endpoint)) parts.push('协议或地址变更：保存时沿用原密钥（不可读时需重新填写）。');
             if (extraSlots.length) parts.push(`部分模型的格式另需「${extraSlots.map(credentialSlotLabel).join('、')}」密钥，保存时会写入同一密钥。`);
-            const edited = proxyMode ? 0 : shown.filter(id => channelKeyEdits(draft).has(id)).length;
-            if (edited) parts.push(`保存时替换 ${edited} 把已修改的密钥（原密钥仍保留在酒馆的密钥管理中）。`);
-            if (typed.length > 1 && proxyMode) {
-                parts.push('当前协议填写了自定义地址时使用反代密码，暂不支持密钥池：请只填写一把密钥。');
-            } else if (!proxyMode && total > 1) {
-                if (typed.length && shown.length) parts.push(`保存时添加 ${typed.length} 把新密钥（共 ${total} 把）。`);
-                parts.push(draft.keyRotate
-                    ? `密钥池：${enabledKeyCount()} 把密钥，${KEY_ROTATIONS[normalizeKeyRotation(draft.keyStrategy)].hint}${platform.isTauriHost ? '。' : '；密钥被上游拒绝（401/403/429）时自动换一把重试。'}`
-                    : '未启用轮询：只使用选中的这一把密钥，其余保留备用。');
-            }
             connection.find('[data-role="credential-hint"]').text(parts.join(' ')).prop('hidden', !parts.length);
+            keyInput.attr('placeholder', hasOwn ? '留空使用已保存凭据' : (usesProxyProfile(draft.format, normalizeText(draft.endpoint)) ? '代理密码' : 'API 密钥'));
             connection.find('.quicker-api__channel-opencode').prop('hidden', draft.format !== 'opencode');
         };
+        const renderKeyPoolHint = () => {
+            const saved = profile && !profile.draft && !draft.isNew;
+            const savedCount = saved ? normalizeKeyPool(profile.keys).length : 0;
+            const parts = [];
+            if (draft.clearPool) parts.push('保存后将清空已保存的密钥池。');
+            else if (savedCount) parts.push(`已保存 ${savedCount} 个额外密钥；输入框留空即保留，填写新密钥会整体替换。`);
+            if (draft.rotateKeys) parts.push('轮询开启：每次请求轮流使用密钥，失败自动切换下一个重试。');
+            connection.find('[data-role="key-pool-hint"]').text(parts.join(' '));
+            connection.find('.quicker-api__key-pool').toggleClass('is-disabled', !draft.rotateKeys);
+        };
         renderCredentialHint();
-
-        const keysChanged = () => {
-            syncChannelKeyText(draft);
-            catalog?.refreshFetchState();
-            renderCredentialHint();
-            refreshChrome();
-        };
-        // Focuses the first empty row, adding one when there is none.
-        const addKeyRow = () => {
-            let row = draft.keyRows.find(item => !normalizeText(item.value));
-            if (!row) {
-                if (isProxy() || shownKeys().length + channelTypedRows(draft).length >= KEY_POOL_LIMIT) return;
-                row = newChannelKeyRow();
-                draft.keyRows.push(row);
-                keysChanged();
-            }
-            keyList.find('[data-key-value]').filter((_, element) => element.dataset.keyValue === row.ref).trigger('focus');
-        };
-        const openPaste = (text = null) => {
-            if (text !== null) pasteInput.val(text);
-            pastePanel.prop('hidden', false);
-            renderPaste();
-            pasteInput.trigger('focus');
-        };
-        const closePaste = () => {
-            pasteInput.val('');
-            pastePanel.prop('hidden', true);
-        };
-
-        // A saved key is edited where it stands: its row empties (or shows the key, when the host allows
-        // reading it) and what is typed there replaces the key when the channel is saved.
-        const beginKeyEdit = async input => {
-            const id = input.dataset.keySaved;
-            if (!id || editingId === id) return;
-            editingId = id;
-            if (draft.keyEdits[id] !== undefined) return;
-            input.readOnly = false;
-            input.value = plainKeys.get(id) || '';
-            input.classList.toggle('quicker-api__secret-masked', !revealed);
-            if (plainKeys.has(id) || plainUnreadable) return;
-            const value = await findSecretBounded(FORMATS[draft.format]?.secretKey, id);
-            if (value === null) {
-                plainUnreadable = true;
-                return;
-            }
-            plainKeys.set(id, String(value));
-            if (editingId !== id || !input.isConnected || input.value || draft.keyEdits[id] !== undefined) return;
-            input.value = String(value);
-            if (document.activeElement === input) input.select();
-        };
-        // Removes the keys that repeat an earlier one. Saved keys are compared only when the host allows reading them.
-        const removeRepeatedKeys = async () => {
-            const shown = shownKeys();
-            const readable = !shown.length || await readSavedKeys();
-            if (!connection[0].isConnected) return;
-            const edits = channelKeyEdits(draft);
-            const first = new Map(); // value -> the ref that keeps it
-            const dropped = new Map(); // removed ref -> the ref that keeps its value
-            for (const id of shown) {
-                const value = edits.get(id) || (readable ? normalizeText(plainKeys.get(id)) : '');
-                if (!value) continue;
-                if (first.has(value)) dropped.set(id, first.get(value)); else first.set(value, id);
-            }
-            for (const row of draft.keyRows) {
-                const value = normalizeText(row.value);
-                if (!value) continue;
-                if (first.has(value)) dropped.set(row.ref, first.get(value)); else first.set(value, row.ref);
-            }
-            const unread = !readable && shown.some(id => !edits.has(id));
-            const note = unread ? `已保存的密钥无法读取，未参与比对。${keyExposureGuidance().warning}` : '';
-            if (!dropped.size) return unread ? toastr.warning(`新添加的密钥中没有重复。${note}`) : toastr.info('没有重复的密钥。');
-            // The key that stays takes over the selection of the one removed.
-            if (dropped.has(draft.keyPrimary)) draft.keyPrimary = dropped.get(draft.keyPrimary);
-            draft.keys = draft.keys.filter(id => !dropped.has(id));
-            draft.keyDisabled = draft.keyDisabled.filter(id => !dropped.has(id));
-            for (const ref of dropped.keys()) delete draft.keyEdits[ref];
-            draft.keyRows = draft.keyRows.filter(row => !dropped.has(row.ref));
-            keysChanged();
-            if (unread) toastr.warning(`已移除 ${dropped.size} 把重复的密钥。${note}`); else toastr.success(`已移除 ${dropped.size} 把重复的密钥。`);
-        };
-
-        // The menu closes when anything outside it is pressed or focus leaves it.
-        detail.off('pointerdown.quickerApiKeyMenu').on('pointerdown.quickerApiKeyMenu', event => {
-            if (!keyMenu.prop('hidden') && !keyMore[0].contains(event.target)) setKeyMenu(false);
-        });
-        keyMore.on('focusout', event => {
-            if (!keyMore[0].contains(event.relatedTarget)) setKeyMenu(false);
-        }).on('keydown', event => {
-            const open = !keyMenu.prop('hidden');
-            if (event.key === 'Escape' && open) {
-                // Escape closes the menu, not the channel manager.
-                event.preventDefault();
-                event.stopPropagation();
-                setKeyMenu(false);
-                keyMoreButton.trigger('focus');
-            } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                event.preventDefault();
-                if (!open) setKeyMenu(true);
-                const items = keyMenu.children(':not(:disabled)').toArray();
-                const at = items.indexOf(document.activeElement);
-                const down = event.key === 'ArrowDown';
-                items[at < 0 ? (down ? 0 : items.length - 1) : (at + (down ? 1 : items.length - 1)) % items.length]?.focus();
-            }
-        });
-
-        connection.on('click', '[data-key-action]', async function (event) {
-            const action = this.dataset.keyAction;
-            // Opened from the keyboard, the menu takes the focus.
-            if (action === 'more') return setKeyMenu(keyMenu.prop('hidden'), event.originalEvent?.detail === 0);
-            if (keyMenu[0].contains(this)) setKeyMenu(false);
-            if (action === 'add') return addKeyRow();
-            if (action === 'dedupe') return removeRepeatedKeys();
-            if (action === 'paste') return isProxy() ? undefined : pastePanel.prop('hidden') ? openPaste() : closePaste();
-            if (action === 'paste-cancel') return closePaste();
-            if (action === 'paste-add') {
-                const { fresh } = pastedKeys();
-                if (!fresh.length) return;
-                draft.keyRows = [...draft.keyRows.filter(row => normalizeText(row.value)), ...fresh.map(value => newChannelKeyRow(value))];
-                closePaste();
-                return keysChanged();
-            }
-            if (action === 'clear') {
-                const shown = shownKeys();
-                draft.keys = draft.keys.filter(id => !shown.includes(id));
-                draft.keyDisabled = draft.keyDisabled.filter(id => !shown.includes(id));
-                draft.keyEdits = {};
-                draft.keyRows = [];
-                closePaste();
-                return keysChanged();
-            }
-            if (action === 'reveal') {
-                // Keys not saved yet are shown either way; saved ones need the host to allow reading them.
-                if (!revealed && !await readSavedKeys()) {
-                    toastr.warning(keyExposureGuidance().warning);
-                    if (!draft.keyRows.some(row => normalizeText(row.value)) && !channelKeyEdits(draft).size) return;
-                }
-                if (!connection[0].isConnected) return;
-                revealed = !revealed;
-                return renderKeys();
-            }
-            if (action === 'copy') {
-                // A saved key that was given a new value is copied as that value.
-                const edits = channelKeyEdits(draft);
-                if (shownKeys().some(id => !edits.has(id)) && !await readSavedKeys()) return toastr.warning(keyExposureGuidance().warning);
-                const values = [...new Set([...shownKeys().map(id => edits.get(id) || plainKeys.get(id)), ...channelTypedRows(draft).map(row => row.value)].filter(Boolean))];
-                if (values.length) await copyToClipboard(values.join('\n'), `已复制 ${values.length} 把密钥。`);
-            }
-        }).on('pointerdown', '[data-key-saved]', function () {
-            // Editable before it takes the focus, so that a touch keyboard opens.
-            this.readOnly = false;
-        }).on('focusin', '[data-key-saved]', function () {
-            beginKeyEdit(this);
-        }).on('input', '[data-key-saved]', function () {
-            const id = this.dataset.keySaved;
-            const value = normalizeText(this.value);
-            // Typing the key back, or emptying the row, leaves the saved key as it is.
-            if (value && value !== plainKeys.get(id)) draft.keyEdits[id] = String(this.value); else delete draft.keyEdits[id];
-            keysChanged();
-        }).on('keydown', '[data-key-saved]', function (event) {
-            if (event.key === 'Enter' && !event.originalEvent?.isComposing) this.blur();
-        }).on('focusout', '[data-key-saved]', function () {
-            if (editingId !== this.dataset.keySaved) return;
-            editingId = '';
-            renderKeys();
-        }).on('input', '[data-key-value]', function () {
-            const row = draft.keyRows.find(item => item.ref === this.dataset.keyValue);
-            if (!row) return;
-            row.value = String(this.value);
-            keysChanged();
-        }).on('paste', '[data-key-value]', function (event) {
-            // Several keys pasted into one row go through the paste box instead.
-            const text = (event.originalEvent || event).clipboardData?.getData('text') || '';
-            if (isProxy() || splitKeyText(text).length < 2) return;
-            event.preventDefault();
-            openPaste(text);
-        }).on('keydown', '[data-key-value]', event => {
-            // Enter moves on to the next key.
-            if (event.key === 'Enter' && !event.originalEvent?.isComposing) addKeyRow();
-        }).on('input', '.quicker-api__channel-key-paste-input', renderPaste).on('change', '[data-key-toggle]', function () {
-            const ref = this.dataset.keyToggle;
-            const row = draft.keyRows.find(item => item.ref === ref);
-            if (!draft.keyRotate) {
-                channelPrimaryTouched.add(draft);
-                draft.keyPrimary = ref;
-            } else if (!this.checked && enabledKeyCount() <= 1) {
-                this.checked = true;
-                toastr.info('轮询至少需要保留一把启用的密钥。');
-                return;
-            } else if (row) {
-                row.off = !this.checked;
-            } else {
-                draft.keyDisabled = this.checked ? draft.keyDisabled.filter(item => item !== ref) : [...draft.keyDisabled, ref];
-            }
-            keysChanged();
-        }).on('click', '[data-key-remove]', function () {
-            const ref = this.dataset.keyRemove;
-            draft.keyRows = draft.keyRows.filter(item => item.ref !== ref);
-            draft.keys = draft.keys.filter(item => item !== ref);
-            draft.keyDisabled = draft.keyDisabled.filter(item => item !== ref);
-            delete draft.keyEdits[ref];
-            keysChanged();
-        }).on('change', '[data-key-rotate]', function () {
-            channelRotationTouched.add(draft);
-            draft.keyRotate = this.checked;
-            // The key in use is always an enabled one.
-            if (!draft.keyRotate && draft.keyDisabled.includes(draft.keyPrimary)) {
-                draft.keyPrimary = shownKeys().find(item => !draft.keyDisabled.includes(item)) || draft.keyPrimary;
-            }
-            keysChanged();
-        }).on('change', '[data-key-strategy]', function () {
-            draft.keyStrategy = normalizeKeyRotation(this.value);
-            keysChanged();
-        });
+        renderKeyPoolHint();
 
         connection.on('input change', '[data-field]', function () {
             const name = this.dataset.field;
-            draft[name] = name === 'name' ? String(this.value).slice(0, 120) : String(this.value);
+            const value = this.type === 'checkbox' ? this.checked : String(this.value);
+            draft[name] = name === 'name' ? String(value).slice(0, 120) : value;
             if (name === 'format') {
                 if (draft.format === 'opencode' && !normalizeText(draft.endpoint)) {
                     draft.endpoint = 'zen';
@@ -4895,17 +4110,15 @@ async function manageChannels(initialId = settings().selectedProfileId) {
                 }
                 catalog?.refreshFormats();
             }
-            if (name === 'endpoint' || name === 'format' || name === 'opencodeApiFormat') catalog?.refreshFetchState();
+            if (name === 'endpoint' || name === 'format' || name === 'opencodeApiFormat' || name === 'key') catalog?.refreshFetchState();
             renderCredentialHint();
+            if (name === 'rotateKeys' || name === 'keyPoolText') renderKeyPoolHint();
             refreshChrome();
         }).on('keydown', 'input', event => {
             if (event.key === 'Enter') {
                 event.preventDefault();
                 event.stopPropagation(); // Host Popup treats Enter as confirmation.
             }
-        }).on('keydown', 'textarea', event => {
-            // Enter starts the next pasted key; the host Popup must not see it as confirmation.
-            if (event.key === 'Enter') event.stopPropagation();
         });
     };
 
@@ -4922,6 +4135,13 @@ async function manageChannels(initialId = settings().selectedProfileId) {
     content.on('click', '[data-channel-action]', async function () {
         const action = this.dataset.channelAction;
         if (action === 'back') return content.attr('data-view', 'list');
+        if (action === 'reveal') {
+            const input = detail.find('[data-field="key"]');
+            const show = input.attr('type') === 'password';
+            input.attr('type', show ? 'text' : 'password');
+            $(this).find('i').attr('class', show ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye');
+            return;
+        }
         if (action === 'new') {
             const used = new Set([...drafts.values()].filter(draft => !draft.deleted).map(draft => draft.name.toLocaleLowerCase()));
             let index = drafts.size + 1;
@@ -4943,6 +4163,15 @@ async function manageChannels(initialId = settings().selectedProfileId) {
             renderDetail();
             toastr.info(`已标记删除“${draft.name}”，点击保存后生效。`);
         }
+        if (action === 'clear-pool') {
+            const draft = drafts.get(currentId);
+            if (!draft) return;
+            draft.clearPool = true;
+            draft.keyPoolText = '';
+            detail.find('[data-field="keyPoolText"]').val('');
+            detail.find('[data-role="key-pool-hint"]').text('保存后将清空已保存的密钥池。');
+            refreshChrome();
+        }
     });
 
     renderSidebar();
@@ -4956,7 +4185,7 @@ async function manageChannels(initialId = settings().selectedProfileId) {
                 $('<p>').text(`删除渠道“${deleted.map(draft => draft.name).join('、')}”？`),
                 $('<p>').text('不会删除任何原生密钥；相关原生预设绑定会被解除。'),
             );
-            if (usedBy.length) message.append($('<p>').text(`便捷方案「${usedBy.join('、')}」使用了这些渠道，删除后会被标记为失效。`));
+            if (usedBy.length) message.append($('<p>').text(`搭配方案「${usedBy.join('、')}」使用了这些渠道，删除后会被标记为失效。`));
             if (!await callQuickerPopup(message, POPUP_TYPE.CONFIRM)) return false;
         }
         const names = new Map();
@@ -5000,8 +4229,6 @@ async function manageChannels(initialId = settings().selectedProfileId) {
                         scheduleSettingsSave();
                         return false;
                     }
-                    // The new keys are saved keys now: a later attempt must not write them again.
-                    Object.assign(draft, { key: '', ...channelKeyDraft(profile) });
                     if (!profiles().includes(profile)) profiles().push(profile);
                     if (profile === liveBefore) reapply = true;
                 } else {
@@ -5467,7 +4694,7 @@ function buildChannelCatalog(draft, profile, { onChange }) {
 }
 
 function quickActionDisplayName(action, index = 0) {
-    return sanitizeName(action.name) || `方案${index + 1}`;
+    return sanitizeName(action.name) || `搭配${index + 1}`;
 }
 
 function nativePresetNames() {
@@ -5511,7 +4738,7 @@ function quickActionParametersEditor(draft, onChange) {
         number.val(entry.value ?? '');
         const hint = $('<small class="quicker-api__quick-param-hint">');
         const row = $('<div class="quicker-api__quick-param">').append(
-            $('<label class="checkbox_label">').attr('title', '取消勾选则本方案不发送该参数').append(send, $('<span>').text(spec.label)),
+            $('<label class="checkbox_label">').attr('title', '取消勾选则本搭配不发送该参数').append(send, $('<span>').text(spec.label)),
             range, number, hint,
         );
         const renderRow = () => {
@@ -5535,7 +4762,7 @@ function quickActionParametersEditor(draft, onChange) {
         renderRow();
         rows.append(row);
     }
-    rows.append($('<small class="quicker-api__quick-params-help">').text('数值留空表示跟随预设；取消勾选则该参数不会发送。仅在该方案处于使用中时生效，不修改预设文件。'));
+    rows.append($('<small class="quicker-api__quick-params-help">').text('数值留空表示跟随预设；取消勾选则该参数不会发送。仅在该搭配处于使用中时生效，不修改预设文件。'));
     toggle.on('change', () => {
         params.enabled = toggle.prop('checked');
         root.toggleClass('is-enabled', params.enabled);
@@ -5583,14 +4810,14 @@ async function chooseQuickActionPlacement(current, onConfirm) {
     const confirm = $('<button type="button" class="menu_button quicker-api__save-button" title="应用" aria-label="应用入口位置"><i class="fa-solid fa-check"></i></button>');
     const cancel = $('<button type="button" class="menu_button" title="取消" aria-label="取消入口位置更改"><i class="fa-solid fa-xmark"></i></button>');
     const header = $('<div class="quicker-api__placement-header">').append(
-        $('<strong>').text('便捷入口位置'),
+        $('<strong>').text('搭配方案入口位置'),
         $('<div class="quicker-api__placement-actions">').append(confirm, cancel),
     );
     const choices = $('<div class="quicker-api__placement-choices">').append(
         $('<button type="button" class="menu_button" data-placement="leftSendForm"><i class="fa-solid fa-arrow-left"></i><span>发送栏左侧</span></button>'),
         $('<button type="button" class="menu_button" data-placement="rightSendForm"><i class="fa-solid fa-arrow-right"></i><span>发送栏右侧</span></button>'),
         $('<button type="button" class="menu_button" data-placement="qrButtons"><i class="fa-solid fa-table-cells-large"></i><span>Quick Reply 按钮栏</span></button>'),
-        $('<button type="button" class="menu_button" data-placement="disabled"><i class="fa-solid fa-ban"></i><span>不使用便捷按钮</span></button>'),
+        $('<button type="button" class="menu_button" data-placement="disabled"><i class="fa-solid fa-ban"></i><span>不使用搭配方案入口</span></button>'),
     );
     const renderSelection = () => choices.find('[data-placement]').each((_, button) => {
         $(button).toggleClass('is-selected', String($(button).data('placement')) === selected);
@@ -5628,14 +4855,14 @@ async function manageQuickActions() {
 
     const content = $('<div class="quicker-api__quick-manager">');
     const header = $('<header class="quicker-api__quick-header">');
-    const title = $('<div class="quicker-api__quick-title"><i class="fa-solid fa-bolt"></i><span>便捷按钮管理</span></div>');
-    const placementButton = $('<button type="button" class="menu_button" title="入口位置" aria-label="设置便捷入口位置"><i class="fa-solid fa-gear"></i><span>位置设置</span></button>');
-    const saveAll = $('<button type="button" class="menu_button quicker-api__save-button" title="保存全部方案到 SillyTavern" aria-label="保存全部方案到 SillyTavern"><i class="fa-solid fa-floppy-disk"></i><span>保存</span></button>');
+    const title = $('<div class="quicker-api__quick-title"><i class="fa-solid fa-link"></i><span>搭配方案</span></div>');
+    const placementButton = $('<button type="button" class="menu_button" title="入口位置" aria-label="设置搭配入口位置"><i class="fa-solid fa-gear"></i><span>位置设置</span></button>');
+    const saveAll = $('<button type="button" class="menu_button quicker-api__save-button" title="保存全部搭配到 SillyTavern" aria-label="保存全部搭配到 SillyTavern"><i class="fa-solid fa-floppy-disk"></i><span>保存</span></button>');
     const close = $('<button type="button" class="menu_button" title="关闭并丢弃更改" aria-label="关闭并丢弃更改"><i class="fa-solid fa-xmark"></i></button>');
     header.append(title, $('<div class="quicker-api__quick-header-actions">').append(placementButton, saveAll, close));
-    const add = $('<button class="menu_button" type="button"><i class="fa-solid fa-plus"></i><span>新增方案</span></button>');
+    const add = $('<button class="menu_button" type="button"><i class="fa-solid fa-plus"></i><span>新增搭配</span></button>');
     const list = $('<div class="quicker-api__quick-list">');
-    const listItems = $('<div class="quicker-api__quick-list-items" role="listbox" aria-label="便捷方案">');
+    const listItems = $('<div class="quicker-api__quick-list-items" role="listbox" aria-label="搭配方案">');
     list.append($('<div class="quicker-api__quick-list-toolbar">').append(add), listItems);
     const editor = $('<div class="quicker-api__quick-editor">');
     content.append(header, $('<div class="quicker-api__quick-columns">').append(list, editor));
@@ -5721,10 +4948,10 @@ async function manageQuickActions() {
         closeModelPicker({ host: quickModelPicker });
         editor.empty().removeClass('has-unsaved-detail');
         if (!detailDraft) {
-            editor.append($('<div class="quicker-api__empty-state">').text('新增方案后，可自由组合预设、配置与模型。'));
+            editor.append($('<div class="quicker-api__empty-state">').text('新增搭配后，把指定模型与指定预设绑定在一起。'));
             return;
         }
-        const name = $('<input class="text_pole" type="text" maxlength="120" placeholder="留空自动命名为方案N">').val(detailDraft.name);
+        const name = $('<input class="text_pole" type="text" maxlength="120" placeholder="留空自动命名为搭配N">').val(detailDraft.name);
         const preset = $(`<select class="text_pole">${presetOptionsHtml(detailDraft.preset)}</select>`);
         const profileSelect = $(`<select class="text_pole">${profileOptionsHtml(detailDraft.profileId)}</select>`);
         const clearModel = $('<button type="button" class="menu_button" title="不切换模型" aria-label="清除模型"><i class="fa-solid fa-xmark"></i></button>')
@@ -5733,7 +4960,7 @@ async function manageQuickActions() {
         const modelControl = $('<div class="quicker-api__quick-model-control">').append(buildModelPicker(quickModelPicker), clearModel);
         const followSwitch = $(`<label class="quicker-api__switch" for="quicker_api_quick_follow_channel" title="开：从其他渠道或“格式”里选模型，会把“配置”一起改成该渠道。关：只写模型名，“配置”保持你自己选的（可为空，运行时作用于当时正在使用的连接）。">
                 <input id="quicker_api_quick_follow_channel" class="quicker-api__switch-input" type="checkbox" role="switch" />
-                <span class="quicker-api__switch-dot" aria-hidden="true"></span>
+                <span class="quicker-api__switch-track" aria-hidden="true"><span class="quicker-api__switch-thumb"></span></span>
                 <span class="quicker-api__switch-label">连同渠道一起切换</span>
             </label>`);
         // A div, not a <label>: the title row holds the switch's own label.
@@ -5751,25 +4978,25 @@ async function manageQuickActions() {
             detailDraft.profileId = normalizeText(profileSelect.val());
             renderEditor();
         });
-        const saveScheme = $('<button type="button" class="menu_button quicker-api__save-button"><i class="fa-solid fa-floppy-disk"></i><span>保存方案</span></button>');
+        const saveScheme = $('<button type="button" class="menu_button quicker-api__save-button"><i class="fa-solid fa-floppy-disk"></i><span>保存搭配</span></button>');
         const cancelScheme = $('<button type="button" class="menu_button"><span>取消</span></button>');
         saveScheme.on('click', () => {
-            if (!detailDraft.preset && !detailDraft.profileId && !detailDraft.model) return toastr.warning('方案至少需要预设、配置或模型中的一项。');
+            if (!detailDraft.preset && !detailDraft.profileId && !detailDraft.model) return toastr.warning('搭配至少需要预设、渠道或模型中的一项。');
             // Only the scheme being confirmed is validated; other schemes keep
             // their (possibly stale) references and are flagged in the list.
             const problems = quickActionProblems(detailDraft);
-            if (problems.length) return toastr.warning(`${problems.join('；')}，请重新选择后再保存方案。`);
+            if (problems.length) return toastr.warning(`${problems.join('；')}，请重新选择后再保存搭配。`);
             const index = globalDraft.findIndex(item => item.id === selectedId);
             if (index < 0) return;
             globalDraft[index] = normalizeQuickAction(structuredClone(detailDraft), index);
             detailDraft = structuredClone(globalDraft[index]);
             detailBaseline = JSON.stringify(detailDraft);
             render();
-            toastr.success('方案修改已保存；点击顶部“保存”后写入设置。');
+            toastr.success('搭配修改已保存；点击顶部“保存”后写入设置。');
         });
         cancelScheme.on('click', () => selectAction(selectedId, true));
         editor.append(
-            $('<h4 class="quicker-api__quick-editor-title">').text('方案详情'),
+            $('<h4 class="quicker-api__quick-editor-title">').text('搭配详情'),
             $('<div class="quicker-api__quick-editor-fields">').append(
                 field('名称', name), field('预设', preset), field('配置', profileSelect), modelField,
                 quickActionParametersEditor(detailDraft, updateDetailSaveState),
@@ -5828,16 +5055,16 @@ async function manageQuickActions() {
         settings().quickActionPlacement = value;
         scheduleSettingsSave();
         ensureQuickActionEntries();
-        toastr.success('便捷入口位置已应用。');
+        toastr.success('搭配方案入口位置已应用。');
     }));
     close.on('click', () => void popup.completeCancelled());
     saveAll.on('click', async () => {
-        if (detailDraft && JSON.stringify(detailDraft) !== detailBaseline) return toastr.warning('当前方案还有未确认的修改，请先点击“保存方案”或“取消”。');
+        if (detailDraft && JSON.stringify(detailDraft) !== detailBaseline) return toastr.warning('当前搭配还有未确认的修改，请先点击“保存搭配”或“取消”。');
         const invalid = globalDraft.find(action => !action.preset && !action.profileId && !action.model);
-        if (invalid) return toastr.warning('请先点击“保存方案”确认每个方案；每项至少需要预设、配置或模型。');
+        if (invalid) return toastr.warning('请先点击“保存搭配”确认每个搭配；每项至少需要预设、渠道或模型。');
         const broken = globalDraft.filter(action => quickActionProblems(action).length).length;
         globalDraft.forEach((action, index) => {
-            action.name = sanitizeName(action.name) || `方案${index + 1}`;
+            action.name = sanitizeName(action.name) || `搭配${index + 1}`;
             action.sequence = index;
         });
         if (managerSaving) return;
@@ -5857,8 +5084,8 @@ async function manageQuickActions() {
         close.prop('disabled', false);
         if (saved && managerOpen) {
             ensureQuickActionEntries();
-            toastr.success('便捷方案已保存到 SillyTavern。');
-            if (broken) toastr.warning(`${broken} 个方案引用的配置或预设已不存在（列表中以 ⚠ 标出），在修复前无法执行。`);
+            toastr.success('搭配方案已保存到 SillyTavern。');
+            if (broken) toastr.warning(`${broken} 个搭配引用的配置或预设已不存在（列表中以 ⚠ 标出），在修复前无法执行。`);
             void popup.completeAffirmative();
         }
     });
@@ -5924,7 +5151,7 @@ function waitForPresetAfter(expectedName, token) {
         };
         const warningTimer = setTimeout(() => {
             if (!settled && token === quickActionTransaction) {
-                toastr.warning('预设仍在应用或回滚中；为避免凭据错配，生成保持阻断。后续便捷方案会在本次事务完成后执行。');
+                toastr.warning('预设仍在应用或回滚中；为避免凭据错配，生成保持阻断。后续搭配方案会在本次事务完成后执行。');
             }
         }, 30000);
         quickPresetWaitCancel = cancel;
@@ -5963,14 +5190,14 @@ async function runQuickAction(action, token) {
     closeQuickActionMenu();
     const problems = quickActionProblems(action);
     if (problems.length) {
-        toastr.error(`${quickActionDisplayName(action)}无法执行：${problems.join('；')}。请在“便捷按钮管理”中重新选择。`);
+        toastr.error(`${quickActionDisplayName(action)}无法执行：${problems.join('；')}。请在“搭配方案”中重新选择。`);
         return;
     }
     beginPresetTransition();
     quickActionBlockingToken = token;
     try {
         if (action.preset && !await selectPresetForQuickAction(action.preset, token)) {
-            if (token === quickActionTransaction) toastr.error('便捷方案的预设不存在或切换未完成。');
+            if (token === quickActionTransaction) toastr.error('搭配方案的预设不存在或切换未完成。');
             return;
         }
         if (token !== quickActionTransaction) return;
@@ -5981,13 +5208,13 @@ async function runQuickAction(action, token) {
             // per-model format and credential are used.
             const options = action.model ? { model: action.model, manageTransition: false } : { applyModel: !action.preset, manageTransition: false };
             if (!profile || !await applyProfileById(action.profileId, token, options)) {
-                if (token === quickActionTransaction) toastr.error('便捷方案的配置未能安全应用。');
+                if (token === quickActionTransaction) toastr.error('搭配方案的渠道未能安全应用。');
                 return;
             }
         }
         if (token !== quickActionTransaction) return;
         if (action.model && !profile && !applyExplicitModel(action.model, '')) {
-            toastr.error('便捷方案模型写入验证失败。');
+            toastr.error('搭配方案模型写入验证失败。');
             return;
         }
         if (token !== quickActionTransaction) return;
@@ -6030,7 +5257,7 @@ function queueQuickAction(action) {
         if (extensionDisabled || teardownPending) return;
         const queueIdle = await waitForStableOperationQueue(30000);
         if (!queueIdle || extensionDisabled || teardownPending) {
-            if (!extensionDisabled && !teardownPending) toastr.error('Quicker Api 仍有未完成操作，便捷方案已取消。');
+            if (!extensionDisabled && !teardownPending) toastr.error('api快捷工具 仍有未完成操作，搭配方案已取消。');
             return;
         }
         const token = ++quickActionTransaction;
@@ -6053,112 +5280,130 @@ function closeQuickActionMenu() {
     $(globalThis.visualViewport).off('.quickerApiMenu');
 }
 
-// The quick entry menu has two contents the user switches between at its top;
-// the choice is remembered. Schemes are untouched by the model list.
-const QUICK_MENU_MODES = Object.freeze([
-    { value: 'schemes', label: '方案', title: '便捷方案：预设、配置与模型的组合' },
-    { value: 'models', label: '模型', title: '快速选模型：所有渠道的收藏模型' },
-]);
-
-function normalizeQuickMenuMode(value) {
-    return value === 'models' ? 'models' : 'schemes';
-}
-
-// The menu's head row: what the menu lists (schemes / models) on the left, the
-// manager behind a gear on the right.
-function quickMenuHead(mode, anchor, placement) {
-    const modes = $('<div class="quicker-api__quick-modes" role="group" aria-label="菜单内容">');
-    for (const option of QUICK_MENU_MODES) {
-        modes.append($('<button type="button" class="quicker-api__quick-mode" data-quicker-api-actionable="true">')
-            .attr({ 'data-quick-mode': option.value, 'aria-pressed': String(option.value === mode), title: option.title })
-            .toggleClass('is-selected', option.value === mode)
-            .text(option.label)
-            .on('click', () => {
-                if (option.value === mode) return;
-                settings().quickMenuMode = option.value;
-                scheduleSettingsSave();
-                closeQuickActionMenu();
-                openQuickActionMenu(anchor, placement);
-                quickActionMenu?.find('.quicker-api__quick-mode.is-selected').trigger('focus');
-            }));
-    }
-    return $('<li class="list-group-item ctx-header quicker-api__quick-head" role="listitem">').append(
-        modes,
-        $('<button type="button" class="quicker-api__quick-manage" data-quicker-api-actionable="true" title="便捷按钮管理" aria-label="便捷按钮管理"><i class="fa-solid fa-gear" aria-hidden="true"></i></button>')
-            .on('click', () => { closeQuickActionMenu(); void manageQuickActions(); }),
-    );
-}
-
-// Picking a model in the quick menu is a one-off scheme of that channel and
-// model: it goes through the same queue and credential checks as a scheme,
-// switches no preset and carries no parameter overrides of its own.
-function queueQuickModel(profileId, model) {
-    const profile = profiles().find(item => item.id === profileId);
-    if (!profile) return quickActionQueue;
-    return queueQuickAction({ ...normalizeQuickAction({ name: `${profile.name} · ${model}`, profileId, model }), id: '' });
-}
-
-function appendQuickMenuModels(menu) {
-    const channels = profiles()
-        .filter(profile => !profile.draft && isFormatSupported(profile.format) && normalizeModelList(profile.availableModels).length)
-        .sort((a, b) => a.name.localeCompare(b.name));
-    if (!channels.length) {
-        menu.append($('<li class="list-group-item ctx-item quicker-api__quick-menu-empty" role="listitem" aria-disabled="true">').append(
-            $('<div class="qr--button-icon fa-solid qr--hidden">'),
-            $('<div class="qr--button-label">').text('暂无收藏模型'),
-        ));
-        return;
-    }
-    for (const profile of channels) {
-        const live = settings().activeProfileId === profile.id && profileMatchesNative(profile, { includeModel: false });
-        const format = live ? liveFormat(profile) : null;
-        const liveModel = format ? nativeModelFor(format) : '';
-        menu.append($('<li class="list-group-item ctx-header quicker-api__quick-group" role="presentation">').toggleClass('is-current', live)
-            .append($('<span>').text(profile.name), $('<small>').text(formatShortLabel(profile.format))));
-        for (const model of normalizeModelList(profile.availableModels)) {
-            const inUse = live && model === liveModel;
-            const name = `${profile.name} · ${model}`;
-            menu.append($('<li class="list-group-item ctx-item quicker-api__quick-model" role="listitem" tabindex="0" data-quicker-api-actionable="true">')
-                .toggleClass('is-active', inUse)
-                .attr({ title: inUse ? `${name}（当前正在使用）` : name, 'aria-current': inUse ? 'true' : null, 'data-profile-id': profile.id, 'data-model': model })
-                .append(
-                    $('<div class="qr--button-icon fa-solid fa-check">').toggleClass('qr--hidden', !inUse),
-                    $('<div class="qr--button-label">').text(model),
-                    modelFormatTag(profile, model),
-                )
-                .on('click', () => { closeQuickActionMenu(); void queueQuickModel(profile.id, model); }));
-        }
-    }
-}
-
-function openQuickActionMenu(anchor, placement) {
+// The chat entry opens a quick model switcher instead of the old scheme list:
+// the live model plus the current channel's favorites/fetched models, followed
+// by every other channel's favorites (picking one applies that channel too).
+function openQuickModelMenu(anchor, placement) {
     if (quickActionMenu?.data('anchor') === anchor) return closeQuickActionMenu();
     closeQuickActionMenu();
-    const actions = [...settings().quickActions].sort((a, b) => a.sequence - b.sequence);
-    const current = activeQuickAction();
-    const mode = normalizeQuickMenuMode(settings().quickMenuMode);
-    const menu = $('<ul class="list-group ctx-menu quicker-api__quick-menu" role="list" tabindex="-1">').toggleClass('is-models', mode === 'models')
-        .data('anchor', anchor).appendTo(document.body);
+    const profile = selectedProfile() || profiles().find(item => item.id === settings().activeProfileId) || null;
+    const activeProfileId = settings().activeProfileId;
+    const liveFormatName = findFormatForCurrentSource() || (profile && liveFormat(profile)) || normalizeFormat($('#quicker_api_format').val());
+    const current = liveFormatName ? nativeModelFor(liveFormatName) : getEditorModel();
+    const menu = $('<ul class="list-group ctx-menu quicker-api__quick-menu quicker-api__model-quick-menu" role="list" tabindex="-1">').data('anchor', anchor).appendTo(document.body);
     quickActionMenu = menu;
-    menu.append(quickMenuHead(mode, anchor, placement));
-    if (mode === 'models') appendQuickMenuModels(menu);
-    else if (!actions.length) menu.append($('<li class="list-group-item ctx-item quicker-api__quick-menu-empty" role="listitem" aria-disabled="true">').append(
-        $('<div class="qr--button-icon fa-solid qr--hidden">'),
-        $('<div class="qr--button-label">').text('暂无方案'),
-    ));
-    if (mode !== 'models') actions.forEach((action, index) => {
-        const name = quickActionDisplayName(action, index);
-        const inUse = action === current;
-        const broken = quickActionProblems(action).length > 0;
-        menu.append($('<li class="list-group-item ctx-item" role="listitem" tabindex="0" data-quicker-api-actionable="true">')
-            .toggleClass('is-active', inUse).toggleClass('is-broken', broken)
-            .attr({ title: broken ? `${name}（引用的配置或预设已不存在）` : inUse ? `${name}（当前正在使用）` : name, 'aria-current': inUse ? 'true' : null })
+    const manageItem = $('<li class="list-group-item ctx-header quicker-api__quick-manage" role="listitem" tabindex="0" data-quicker-api-actionable="true" title="搭配方案：把模型与预设绑定在一起">')
+        .append(
+            $('<div class="qr--button-icon fa-solid fa-link">'),
+            $('<div class="qr--button-label">').append(
+                $('<span>').text('模型快速选择'),
+                current ? $('<small class="quicker-api__model-quick-current">').text(current) : null,
+            ),
+            $('<div class="quicker-api__quick-menu-params">').text('搭配方案'),
+        )
+        .on('click', () => { closeQuickActionMenu(); void manageQuickActions(); });
+    menu.append(manageItem);
+    const searchInput = $('<input class="text_pole quicker-api__model-quick-search-input" type="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="搜索模型或输入新模型 ID" aria-label="搜索模型">');
+    const searchItem = $('<li class="list-group-item quicker-api__model-quick-search" role="presentation">').append(searchInput);
+    menu.append(searchItem);
+
+    // Two-level navigation: a channel list first, then the models of one
+    // channel. `view` is 'channels' or 'models'; `activeChannel` is the channel
+    // whose model list is shown in the second level.
+    let view = 'channels';
+    let activeChannel = null;
+
+    const groupHeader = text => $('<li class="list-group-item ctx-header quicker-api__model-quick-group" role="presentation">').append($('<span>').text(text));
+    const modelEntry = (model, owner) => {
+        const isActive = Boolean(current) && model === current && owner && owner.id === activeProfileId;
+        const favorite = owner ? normalizeModelList(owner.availableModels).includes(model) : false;
+        return $('<li class="list-group-item ctx-item quicker-api__model-quick-item" role="listitem" tabindex="0" data-quicker-api-actionable="true">')
+            .toggleClass('is-active', isActive)
+            .attr({ 'data-model': model, 'data-profile-id': owner?.id || '', 'aria-current': isActive ? 'true' : null, title: owner && owner !== profile ? `${owner.name} · ${model}（选择后切换渠道）` : model })
             .append(
-                $('<div class="qr--button-icon fa-solid">').addClass(broken ? 'fa-triangle-exclamation' : 'fa-check').toggleClass('qr--hidden', !inUse && !broken),
-                $('<div class="qr--button-label">').text(name),
-                action.params?.enabled ? $('<div class="quicker-api__quick-menu-params fa-solid fa-sliders" title="此方案自定义了预设参数">') : null,
+                $('<div class="qr--button-icon fa-solid">').addClass(favorite ? 'fa-star' : 'fa-cloud').toggleClass('qr--hidden', !favorite),
+                $('<div class="qr--button-label">').append(
+                    $('<span class="quicker-api__model-quick-name">').text(model),
+                    owner && owner !== profile ? $('<small class="quicker-api__model-quick-owner">').text(owner.name) : null,
+                ),
+                isActive ? $('<div class="quicker-api__quick-menu-params fa-solid fa-check" title="当前正在使用">') : null,
             )
-            .on('click', () => { closeQuickActionMenu(); void queueQuickAction(action); }));
+            .on('click', () => { closeQuickActionMenu(); if (owner) void useProviderModel(owner, model); });
+    };
+    const channelEntry = channel => {
+        const isActiveChannel = channel.id === activeProfileId;
+        const config = FORMATS[channel.format];
+        return $('<li class="list-group-item ctx-item quicker-api__model-quick-channel" role="listitem" tabindex="0" data-quicker-api-actionable="true">')
+            .toggleClass('is-active', isActiveChannel)
+            .attr({ 'data-profile-id': channel.id, title: isActiveChannel ? `${channel.name}（当前渠道）` : channel.name })
+            .append(
+                $('<div class="qr--button-icon fa-solid fa-plug">'),
+                $('<div class="qr--button-label">').append(
+                    $('<span class="quicker-api__model-quick-name">').text(channel.name),
+                    $('<small class="quicker-api__model-quick-owner">').text([config?.label, normalizeText(channel.endpoint)].filter(Boolean).join(' · ') || channel.format),
+                ),
+                $('<div class="quicker-api__quick-menu-params fa-solid fa-chevron-right" title="查看该渠道的模型">'),
+            )
+            .on('click', () => { view = 'models'; activeChannel = channel; searchInput.val(''); render(); });
+    };
+    const backEntry = () => $('<li class="list-group-item ctx-item quicker-api__model-quick-back" role="listitem" tabindex="0" data-quicker-api-actionable="true">')
+        .append(
+            $('<div class="qr--button-icon fa-solid fa-arrow-left">'),
+            $('<div class="qr--button-label">').text('返回渠道列表'),
+        )
+        .on('click', () => { view = 'channels'; activeChannel = null; searchInput.val(''); render(); });
+
+    const render = () => {
+        const query = normalizeText(searchInput.val());
+        searchItem.nextAll().remove();
+        const append = entries => { for (const entry of entries) menu.append(entry); };
+        const addEntry = profileForAdd => $('<li class="list-group-item ctx-item quicker-api__model-quick-add" role="listitem" tabindex="0" data-quicker-api-actionable="true">')
+            .append($('<div class="qr--button-icon fa-solid fa-plus">'), $('<div class="qr--button-label">').text(`收藏并使用“${query}”`))
+            .on('click', () => { closeQuickActionMenu(); void favoriteAndUseModel(profileForAdd, query); });
+        const emptyEntry = text => $('<li class="list-group-item ctx-item quicker-api__quick-menu-empty" role="listitem" aria-disabled="true">').append(
+            $('<div class="qr--button-icon fa-solid qr--hidden">'),
+            $('<div class="qr--button-label">').text(text),
+        );
+
+        // Second level: the model catalog of the chosen channel.
+        if (view === 'models' && activeChannel) {
+            menu.append(backEntry());
+            menu.append(groupHeader(activeChannel.name));
+            let modelCount = 0;
+            const favorites = normalizeModelList(activeChannel.availableModels || []);
+            const fetched = profileFetchedModels(activeChannel);
+            const base = activeChannel.id === activeProfileId ? [current, ...favorites, ...fetched] : [...favorites, ...fetched];
+            const models = [...new Set(base.filter(Boolean))]
+                .filter(model => matchesModelSearch(model, query))
+                .map(model => modelEntry(model, activeChannel));
+            append(models); modelCount = models.length;
+            if (query && hasManagedModels(activeChannel.format) && !favorites.includes(query) && !fetched.includes(query)) {
+                menu.append(addEntry(activeChannel)); modelCount++;
+            }
+            if (!modelCount) menu.append(emptyEntry('该渠道暂无模型；输入 ID 回车即可添加'));
+            return;
+        }
+
+        // First level: channel list, the current channel first.
+        const channels = profiles().filter(channel => !channel.draft && isFormatSupported(channel.format)
+            && (channel.id === activeProfileId || matchesModelSearch(channel.name, query)));
+        const ordered = [...channels.filter(channel => channel.id === activeProfileId), ...channels.filter(channel => channel.id !== activeProfileId)];
+        append(ordered.map(channelEntry));
+        if (!ordered.length) menu.append(emptyEntry('没有匹配的渠道；请先在设置里配置 API 渠道'));
+    };
+    render();
+    searchInput.on('input', render).on('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            // Only the model view turns a typed ID into a favorite-and-use.
+            const query = normalizeText(searchInput.val());
+            if (view === 'models' && activeChannel && query && hasManagedModels(activeChannel.format)) {
+                closeQuickActionMenu();
+                void favoriteAndUseModel(activeChannel, query);
+            }
+            return;
+        }
+        if (event.key === 'Escape') { event.preventDefault(); closeQuickActionMenu(); anchor.focus?.(); }
     });
     const actionable = () => menu.find('[data-quicker-api-actionable="true"]');
     menu.on('keydown', '[data-quicker-api-actionable="true"]', event => {
@@ -6194,17 +5439,17 @@ function openQuickActionMenu(anchor, placement) {
     });
     $(window).on('resize.quickerApiMenu scroll.quickerApiMenu blur.quickerApiMenu', closeOnViewport);
     $(globalThis.visualViewport).on('resize.quickerApiMenu scroll.quickerApiMenu', closeOnViewport);
-    actionable().first().trigger('focus');
+    if (!globalThis.matchMedia?.('(pointer: coarse)').matches) searchInput.trigger('focus');
 }
 
 function makeQuickActionEntry(id, placement) {
     const entry = placement !== 'qrButtons'
-        ? $('<div class="quicker-api__quick-entry fa-solid fa-bolt interactable" role="button" tabindex="0" aria-label="Quicker Api 便捷方案" title="Quicker Api 便捷方案"></div>')
-        : $('<button type="button" class="qr--button quicker-api__quick-entry" aria-label="Quicker Api 便捷方案" title="Quicker Api 便捷方案"><i class="fa-solid fa-bolt"></i><span>Quicker Api</span></button>');
+        ? $('<div class="quicker-api__quick-entry fa-solid fa-bolt interactable" role="button" tabindex="0" aria-label="api快捷工具 模型快速选择" title="api快捷工具 模型快速选择"></div>')
+        : $('<button type="button" class="qr--button quicker-api__quick-entry" aria-label="api快捷工具 模型快速选择" title="api快捷工具 模型快速选择"><i class="fa-solid fa-bolt"></i><span>api快捷工具</span></button>');
     return entry.attr('id', id)
-        .on('click.quickerApi', event => { event.stopPropagation(); openQuickActionMenu(event.currentTarget, placement); })
+        .on('click.quickerApi', event => { event.stopPropagation(); openQuickModelMenu(event.currentTarget, placement); })
         .on('keydown.quickerApi', event => {
-            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openQuickActionMenu(event.currentTarget, placement); }
+            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openQuickModelMenu(event.currentTarget, placement); }
         });
 }
 
@@ -6448,6 +5693,82 @@ function matchesPresetSaveIntent(intent, body) {
         && normalizeText(body.preset[config.endpointField]) === normalizeText(profile.endpoint);
 }
 
+// The credential tokens a generation request may rotate through, when the
+// active provider enables it and the request speaks the provider's own source.
+// Secret slots rotate the backend-resolved secret id; proxy slots rotate the
+// reverse-proxy password. Returns null when rotation does not apply.
+function generationRotationPlan(body) {
+    if (!body || extensionDisabled || teardownPending) return null;
+    const profile = profiles().find(item => item.id === settings().activeProfileId);
+    if (!profile || profile.rotateKeys !== true) return null;
+    const config = FORMATS[profile.format];
+    if (body.chat_completion_source !== config.source) return null;
+    const tokens = profileKeyPool(profile).map(id => keyPoolEntryCredential(profile, id)).filter(Boolean);
+    if (tokens.length < 2) return null;
+    const mode = tokens[0].type;
+    if (!tokens.every(token => token.type === mode)) return null;
+    return {
+        profileId: profile.id,
+        mode,
+        tokens: tokens.map(token => mode === 'secret' ? token.secretId : token.password),
+    };
+}
+
+// Advances the round-robin cursor and returns the index to start this request.
+function rotationStartIndex(plan) {
+    const cursor = keyRotationCursor.get(plan.profileId) || 0;
+    keyRotationCursor.set(plan.profileId, (cursor + 1) % plan.tokens.length);
+    return cursor % plan.tokens.length;
+}
+
+function withRotationToken(body, plan, index) {
+    const token = plan.tokens[index];
+    if (plan.mode === 'secret') body.secret_id = token;
+    else body.proxy_password = token;
+    return body;
+}
+
+function rewriteGenerationOptions(options, body) {
+    return { ...options, body: JSON.stringify(body) };
+}
+
+async function isRetryableKeyFailure(response) {
+    if (!response) return false;
+    if (KEY_RETRYABLE_STATUS.has(response.status)) return true;
+    if (response.status !== 400) return false;
+    try {
+        const text = await response.clone().text();
+        return /unauthori[sz]ed|invalid[_ ]?(api[ _]?key|token|credential)|api[ -]?key|insufficient|quota|rate[ -]?limit|429|401|403/i.test(text.slice(0, 4000));
+    } catch {
+        return false;
+    }
+}
+
+// Sends a generation request, rotating through the key pool on retryable
+// failures. The original response (or the last error) is what the caller sees.
+async function fetchGenerationWithRotation(delegate, thisArg, resource, options, plan, originalBody) {
+    const order = [];
+    const start = rotationStartIndex(plan);
+    for (let i = 0; i < plan.tokens.length; i++) order.push((start + i) % plan.tokens.length);
+    let lastResponse = null;
+    let lastError = null;
+    for (let attempt = 0; attempt < order.length; attempt++) {
+        const body = withRotationToken(originalBody ? { ...originalBody } : {}, plan, order[attempt]);
+        try {
+            lastResponse = await delegate.call(thisArg, resource, rewriteGenerationOptions(options, body));
+        } catch (error) {
+            if (options?.signal?.aborted || error?.name === 'AbortError') throw error;
+            lastError = error;
+            continue;
+        }
+        if (!(await isRetryableKeyFailure(lastResponse)) || attempt === order.length - 1) {
+            return lastResponse;
+        }
+    }
+    if (lastError) throw lastError;
+    return lastResponse;
+}
+
 function installPresetSaveObserver() {
     if (originalFetch) return;
     const stableFetchDelegate = globalThis.fetch;
@@ -6473,20 +5794,25 @@ function installPresetSaveObserver() {
                 latestPresetSaves.set(normalizeText(body.name), intent.sequence);
             }
         }
+        let generationRotation = null;
+        let generationBody = null;
+        if (method === 'POST' && path === GENERATION_PATH && !extensionDisabled && !teardownPending) {
+            generationBody = await requestJson(resource, options);
+            generationRotation = generationRotationPlan(generationBody);
+        }
         if (settingsObservation) markSettingsSaveSent(settingsObservation.snapshot);
         // Keep a stable delegate: later extensions may still call this wrapper
         // after teardown. Never mutate the request, response, or their bodies.
         let response;
         try {
-            response = await stableFetchDelegate.apply(this, arguments);
+            if (generationRotation) {
+                response = await fetchGenerationWithRotation(stableFetchDelegate, this, resource, options, generationRotation, generationBody);
+            } else {
+                response = await stableFetchDelegate.apply(this, arguments);
+            }
         } catch (error) {
             if (settingsObservation) finishSettingsSave(settingsObservation.snapshot, false);
             throw error;
-        }
-        // A refused key of a pooled Profile: resend the identical request with
-        // the next key. The request itself is still never modified.
-        if (method === 'POST' && path === GENERATE_PATH && typeof options?.body === 'string' && !extensionDisabled && !teardownPending) {
-            response = await failoverGeneration(response, options, () => stableFetchDelegate.call(this, resource, options));
         }
         if (settingsObservation) {
             const success = await settingsObservation.succeeded(response);
@@ -6529,7 +5855,7 @@ function captureNativePresetSave(event, type) {
         || (profile.format === 'opencode' && $('#quicker_api_opencode_format').val() !== profile.opencodeApiFormat)
         || normalizeText($('#quicker_api_url').val()) !== normalizeText(profile.endpoint)
         || (keyEditorDirty && normalizeText($('#quicker_api_key_input').val()))) {
-        return stop('URL、密钥或格式有未保存修改，请先点击 Quicker Api 的“保存 API 设置”。仅切换模型无需这一步。');
+        return stop('接口地址、密钥或格式有未保存修改，请先点击 api快捷工具 的“保存 API 设置”。仅切换模型无需这一步。');
     }
     // Native saveOpenAIPreset snapshots oai_settings synchronously in its click
     // handler. Synchronize BEFORE that handler, not after observing its fetch.
@@ -6613,21 +5939,12 @@ function bindEvents() {
         scheduleSettingsSave();
         renderStatus();
     });
-    // Relabel in place: rebuilding the list would also re-render the editor.
-    $('#quicker_api_hide_profile_format').on('change', function () {
-        settings().hideProfileFormat = $(this).prop('checked') === true;
-        scheduleSettingsSave();
-        const byId = new Map(profiles().map(profile => [profile.id, profile]));
-        $('#quicker_api_profile_select option').each(function () {
-            const profile = byId.get(this.value);
-            if (profile) labelProfileOption($(this), profile);
-        });
-    });
     $('#quicker_api_save').on('click', () => void enqueueOperation(saveSelectedProfile));
     $('#quicker_api_rename').on('click', renameSelectedProfile);
     $('#quicker_api_copy').on('click', copySelectedProfile);
     $('#quicker_api_import_native').on('click', () => void enqueueOperation(importNativeProfile));
-    $('#quicker_api_backup').on('click', () => void manageBackup());
+    $('#quicker_api_export').on('click', () => void enqueueOperation(exportBackup));
+    $('#quicker_api_import').on('click', () => void enqueueOperation(importBackup));
     $('#quicker_api_delete').on('click', deleteSelectedProfile);
     $('#quicker_api_reveal_key').on('click', () => void enqueueOperation(revealBoundSecret));
     $('#quicker_api_copy_key').on('click', () => void enqueueOperation(copyBoundSecret));
@@ -6717,9 +6034,8 @@ function renderPanelMode() {
     $('#quicker_api').toggleClass('is-native-ui', nativeUi);
     $('#quicker_api_mode')
         .prop('checked', !nativeUi)
-        .closest('label').attr('title', nativeUi ? '开启后切回 Quicker Api 界面' : '关闭后切回 SillyTavern 原生界面');
+        .closest('label').attr('title', nativeUi ? '开启后切回 api快捷工具 界面' : '关闭后切回 SillyTavern 原生界面');
     $('#quicker_api_preset_link').prop('checked', presetLinkEnabled());
-    $('#quicker_api_hide_profile_format').prop('checked', settings().hideProfileFormat !== false);
 }
 
 // Native UI hands the connection to the host's own controls. Switching back
@@ -6734,7 +6050,7 @@ async function setNativeUi(nativeUi) {
     updatePanelVisibility();
     if (nativeUi) return;
     await enqueueOperation(async () => {
-        if (!await readAuthoritativeSecretState()) toastr.warning('Quicker Api 暂时无法读取权威密钥状态；切换将保持阻断。');
+        if (!await readAuthoritativeSecretState()) toastr.warning('api快捷工具 暂时无法读取权威密钥状态；切换将保持阻断。');
         await restoreInitialProfileSelection();
     });
 }
@@ -6850,7 +6166,7 @@ async function teardownQuickerApi() {
 
 function detectConflict() {
     if (!document.getElementById('apihub_container')) return false;
-    toastr.warning('Quicker Api 与 API Hub 都会管理连接；Quicker Api 已停止注入以避免冲突。');
+    toastr.warning('api快捷工具 与 API Hub 都会管理连接；api快捷工具 已停止注入以避免冲突。');
     return true;
 }
 
@@ -6864,7 +6180,7 @@ function watchForDomChanges() {
         }
         if (apiHubAdded || document.getElementById('apihub_container')) {
             void teardownQuickerApi().then(didTeardown => {
-                if (didTeardown) toastr.warning('检测到 API Hub，Quicker Api 已在安全回滚完成后停用。');
+                if (didTeardown) toastr.warning('检测到 API Hub，api快捷工具 已在安全回滚完成后停用。');
             });
             return;
         }
@@ -6894,13 +6210,14 @@ jQuery(() => {
     }
     if (document.getElementById('quicker_api')) return;
     $('#chat_completion_source').after(toolbarHtml());
+    setupNativeCollapse();
     $('#quicker_api_format').val(findFormatForCurrentSource() || 'openai');
     updatePanelVisibility();
     bindEvents();
     renderProfiles();
     watchForDomChanges();
     void enqueueOperation(async () => {
-        if (!await readAuthoritativeSecretState()) toastr.warning('Quicker Api 暂时无法读取权威密钥状态；切换将保持阻断。');
+        if (!await readAuthoritativeSecretState()) toastr.warning('api快捷工具 暂时无法读取权威密钥状态；切换将保持阻断。');
         if (!settings().nativeUi) await restoreInitialProfileSelection();
         else renderStatus();
     });

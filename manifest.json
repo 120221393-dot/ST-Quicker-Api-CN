@@ -1,12 +1,12 @@
 {
     "name": "ST Quicker Api",  
-    "display_name": "更快更好的酒馆 Api 管理 / ST Quicker Api",
+    "display_name": "api快捷工具",
     "loading_order": 3,
     "requires": [],
     "optional": [],
-    "description": "更方便地管理/切换 API 配置",
+    "description": "更方便地管理/切换 API 配置，支持配置与密钥备份",
     "js": "index.js",
     "css": "style.css",
-    "author": "Qianzhuo, 120221393-dot",
-    "version": "5.0.1"
+    "author": "Qianzhuo",
+    "version": "4.7.0"
 }
